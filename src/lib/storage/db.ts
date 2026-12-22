@@ -1,7 +1,11 @@
 import { Pool } from "pg";
 
 import { logWarn } from "@/lib/observability/logger";
-import { STORAGE_MIGRATIONS } from "@/lib/storage/migrations";
+import {
+  STORAGE_MIGRATIONS,
+  summarizeMigrationRevisions,
+  type MigrationRevisionSummary,
+} from "@/lib/storage/migrations";
 
 type DatabaseExecution<T> =
   | {
@@ -117,6 +121,63 @@ export async function getDatabaseMigrationStatus() {
     return { configured: true, ready, appliedId, expectedId };
   } catch {
     return { configured: true, ready: false, appliedId: null, expectedId };
+  }
+}
+
+export type MigrationDiagnostics = MigrationRevisionSummary & {
+  configured: boolean;
+  ready: boolean;
+  readFailed: boolean;
+};
+
+const EMPTY_MIGRATION_SUMMARY: MigrationRevisionSummary = {
+  applied: [],
+  pending: [],
+  unexpected: [],
+  unreadable: [],
+  truncated: false,
+  expectedCount: STORAGE_MIGRATIONS.length,
+  recordedCount: 0,
+};
+
+/**
+ * Read-only migration diagnostics. Unlike getDatabaseMigrationStatus this
+ * never runs ensureSchema or applies pending migrations, so an operator can
+ * inspect a stale database without mutating it.
+ */
+export async function getMigrationDiagnostics(): Promise<MigrationDiagnostics> {
+  const targetPool = getPool();
+  if (!targetPool) {
+    return {
+      configured: false,
+      ready: true,
+      readFailed: false,
+      ...EMPTY_MIGRATION_SUMMARY,
+    };
+  }
+
+  try {
+    const result = await targetPool.query<{ id: unknown }>(
+      "SELECT id FROM fortexa_schema_migrations"
+    );
+    const rows = Array.isArray(result.rows) ? result.rows : [];
+    const summary = summarizeMigrationRevisions(
+      rows.map((row) => row?.id),
+      STORAGE_MIGRATIONS
+    );
+    return {
+      configured: true,
+      ready: summary.pending.length === 0,
+      readFailed: false,
+      ...summary,
+    };
+  } catch {
+    return {
+      configured: true,
+      ready: false,
+      readFailed: true,
+      ...EMPTY_MIGRATION_SUMMARY,
+    };
   }
 }
 

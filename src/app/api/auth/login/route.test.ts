@@ -13,6 +13,7 @@ import {
 } from "@/lib/auth/login-lockout";
 import { POST as createChallenge } from "@/app/api/auth/challenge/route";
 import { POST as login } from "@/app/api/auth/login/route";
+import { buildSecurityHeaders } from "@/lib/security/headers";
 
 const AUTHORIZED_SECRET = "SAKICEVQLYWGSOJS4WW7HZJWAHZVEEBS527LHK5V4MLJALYKICQCJXMW";
 const AUTHORIZED_PUBLIC_KEY = "GBXFXNDLV4LSWA4VB7YIL5GBD7BVNR22SGBTDKMO2SBZZHDXSKZYCP7L";
@@ -120,7 +121,7 @@ describe("/api/auth/login challenge-signature flow", () => {
     const challenge = await issueChallenge(AUTHORIZED_PUBLIC_KEY);
     const signature = signSep53Message(AUTHORIZED_SECRET, challenge.message);
 
-    vi.advanceTimesBy(61_000);
+    vi.advanceTimersByTime(61_000);
 
     const response = await login(
       loginRequest({

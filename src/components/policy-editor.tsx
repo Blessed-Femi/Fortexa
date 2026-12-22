@@ -8,7 +8,14 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { useAuthSession } from "@/lib/auth/use-auth-session";
+import { previewMemoRuleExample } from "@/lib/decision/engine";
 import type { SimulationReport, SimulationSource } from "@/lib/decision/simulate";
+import {
+  normalizeMemoDestinationList,
+  parseMemoDestinationBatch,
+  removeMemoDestination,
+  type MemoDestinationIssue,
+} from "@/lib/policy/memo-destinations";
 import {
   applyValidateResponse,
   buildValidationDisplayErrors,
@@ -30,6 +37,7 @@ type PolicyResponse = {
   version?: number;
   error?: string;
   code?: string;
+  details?: { fieldErrors?: Record<string, string[] | undefined> };
 };
 
 type PolicyConflictResponse = {
@@ -115,6 +123,10 @@ export function PolicyEditor({
   const [previewingRollback, setPreviewingRollback] = useState(false);
   const [validationGate, setValidationGate] = useState<PolicyValidationGate>(INITIAL_POLICY_VALIDATION_GATE);
   const [serverNetworkMatches, setServerNetworkMatches] = useState<boolean | null>(null);
+  const [memoDestinations, setMemoDestinations] = useState<string[]>([]);
+  const [memoBatchInput, setMemoBatchInput] = useState("");
+  const [memoInputErrors, setMemoInputErrors] = useState<MemoDestinationIssue[]>([]);
+  const [selectedMemoDestination, setSelectedMemoDestination] = useState<string | null>(null);
 
   const sensitivePayload = hasSensitiveField(policy);
   const networkMismatch = !networkMatches || serverNetworkMatches === false;
@@ -129,7 +141,43 @@ export function PolicyEditor({
       blockedDomains: textToList(blockedDomains),
       allowedTools: textToList(allowedTools),
       blockedTools: textToList(blockedTools),
+      memoRequiredDestinations: memoDestinations,
     };
+  }
+
+  function syncMemoDestinationsFromPolicy(next: PolicyConfig) {
+    const list = normalizeMemoDestinationList(next.memoRequiredDestinations ?? []);
+    setMemoDestinations(list);
+    setMemoBatchInput("");
+    setMemoInputErrors([]);
+    setSelectedMemoDestination((current) =>
+      current && list.includes(current) ? current : (list[0] ?? null),
+    );
+  }
+
+  function handleAddMemoDestinations() {
+    if (writeDisabled) {
+      return false;
+    }
+    const { accepted, errors } = parseMemoDestinationBatch(memoBatchInput, memoDestinations);
+    setMemoInputErrors(errors);
+    if (accepted.length > 0) {
+      setMemoDestinations((current) => [...current, ...accepted]);
+      setSelectedMemoDestination((current) => current ?? accepted[0] ?? null);
+      setMemoBatchInput("");
+    }
+  }
+
+  function handleRemoveMemoDestination(value: string) {
+    if (writeDisabled) {
+      return false;
+    }
+    const next = removeMemoDestination(memoDestinations, value);
+    setMemoDestinations(next);
+    setMemoInputErrors([]);
+    setSelectedMemoDestination((current) =>
+      current === value ? (next[0] ?? null) : current,
+    );
   }
 
   /** Serialized current draft — binds any validation result to the exact document it checked. */
@@ -155,6 +203,7 @@ export function PolicyEditor({
       setBlockedDomains(listToText(payload.policy.blockedDomains));
       setAllowedTools(listToText(payload.policy.allowedTools));
       setBlockedTools(listToText(payload.policy.blockedTools));
+      syncMemoDestinationsFromPolicy(payload.policy);
       setUpdatedAt(payload.updatedAt ?? null);
       setVersion(payload.version ?? null);
       setConflict(null);
@@ -198,6 +247,7 @@ export function PolicyEditor({
       setBlockedDomains(listToText(payload.policy.blockedDomains));
       setAllowedTools(listToText(payload.policy.allowedTools));
       setBlockedTools(listToText(payload.policy.blockedTools));
+      syncMemoDestinationsFromPolicy(payload.policy);
       setUpdatedAt(payload.updatedAt ?? null);
       setVersion(payload.version ?? null);
       setConflict(null);
@@ -261,7 +311,7 @@ export function PolicyEditor({
         if (conflictBody.code === "NETWORK_MISMATCH") {
           setServerNetworkMatches(false);
           setStatus(conflictBody.error ?? "Server network changed. Saving is disabled.");
-          return;
+          return false;
         }
         const expectedVersion =
           conflictBody.expectedVersion ?? version ?? -1;
@@ -293,7 +343,11 @@ export function PolicyEditor({
             status: "invalid",
             draftKey: null,
             errors: [],
-            fieldErrors: payload.details.fieldErrors,
+            fieldErrors: Object.fromEntries(
+              Object.entries(payload.details.fieldErrors).filter(
+                (entry): entry is [string, string[]] => Array.isArray(entry[1]),
+              ),
+            ),
           });
         }
         setStatus(payload.error ?? "Failed to save policy.");
@@ -305,6 +359,7 @@ export function PolicyEditor({
       setBlockedDomains(listToText(payload.policy.blockedDomains));
       setAllowedTools(listToText(payload.policy.allowedTools));
       setBlockedTools(listToText(payload.policy.blockedTools));
+      syncMemoDestinationsFromPolicy(payload.policy);
       setUpdatedAt(payload.updatedAt ?? null);
       setVersion(payload.version ?? null);
       setStatus(successStatus);
@@ -526,6 +581,7 @@ export function PolicyEditor({
       setBlockedDomains(listToText(payload.policy.blockedDomains));
       setAllowedTools(listToText(payload.policy.allowedTools));
       setBlockedTools(listToText(payload.policy.blockedTools));
+      syncMemoDestinationsFromPolicy(payload.policy);
       setUpdatedAt(payload.updatedAt ?? null);
       setVersion(payload.version ?? null);
       setRollbackPreview(null);
@@ -567,6 +623,7 @@ export function PolicyEditor({
       setBlockedDomains(listToText(payload.policy.blockedDomains));
       setAllowedTools(listToText(payload.policy.allowedTools));
       setBlockedTools(listToText(payload.policy.blockedTools));
+      syncMemoDestinationsFromPolicy(payload.policy);
       setUpdatedAt(payload.updatedAt ?? null);
       setVersion(payload.version ?? null);
       setStatus("Policy imported successfully.");
@@ -600,6 +657,12 @@ export function PolicyEditor({
     void loadPolicy();
     void loadHistory();
   }, [loadPolicy, loadHistory]);
+
+  const memoExampleDestination = selectedMemoDestination ?? memoDestinations[0] ?? null;
+  const memoRuleExample =
+    policy && memoExampleDestination
+      ? previewMemoRuleExample(buildDraftPolicy(policy), memoExampleDestination)
+      : null;
 
   return (
     <div className="space-y-6">
@@ -731,6 +794,136 @@ export function PolicyEditor({
           </CardContent>
         </Card>
       </section>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>Memo-required Stellar destinations</CardTitle>
+          <CardDescription>
+            Payments to these accounts require a memo. Paste one or more Stellar public keys, review the parsed
+            additions, and remove entries individually. Changes stay in the draft until you save.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <div className="space-y-2">
+            <label
+              htmlFor="memo-destination-batch"
+              className="text-xs font-medium uppercase tracking-wider text-[hsl(var(--muted-foreground))]"
+            >
+              Paste destinations
+            </label>
+            <textarea
+              id="memo-destination-batch"
+              data-testid="memo-destination-input"
+              value={memoBatchInput}
+              disabled={writeDisabled}
+              onChange={(event) => setMemoBatchInput(event.target.value)}
+              placeholder={"G...\nG..."}
+              className="min-h-24 w-full rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.4)] px-3 py-2 font-mono text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[hsl(var(--ring)/0.4)] disabled:cursor-not-allowed disabled:opacity-50"
+            />
+            <p className="text-xs text-[hsl(var(--muted-foreground))]">
+              Separate multiple accounts with new lines or commas. Accounts are uppercased and duplicates are
+              rejected with inline feedback.
+            </p>
+            <Button
+              data-testid="memo-add-button"
+              variant="outline"
+              onClick={handleAddMemoDestinations}
+              disabled={writeDisabled || memoBatchInput.trim().length === 0}
+            >
+              Add destinations
+            </Button>
+          </div>
+
+          {memoInputErrors.length > 0 ? (
+            <div
+              data-testid="memo-destination-errors"
+              role="alert"
+              className="space-y-1 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-sm text-rose-100"
+            >
+              {memoInputErrors.map((issue, index) => (
+                <p key={`${issue.reason}-${issue.entry}-${index}`} className="break-all">
+                  <span className="font-medium">
+                    {issue.reason === "duplicate" ? "Duplicate" : "Invalid account"}:
+                  </span>{" "}
+                  <span className="font-mono text-xs">{issue.entry}</span> — {issue.message}
+                </p>
+              ))}
+            </div>
+          ) : null}
+
+          <div className="space-y-2">
+            <p className="text-xs font-medium uppercase tracking-wider text-[hsl(var(--muted-foreground))]">
+              Required memo destinations ({memoDestinations.length})
+            </p>
+            {memoDestinations.length === 0 ? (
+              <p
+                data-testid="memo-destination-empty"
+                className="rounded-xl border border-dashed border-[hsl(var(--border))] px-3 py-4 text-sm text-[hsl(var(--muted-foreground))]"
+              >
+                No memo-required destinations in this draft.
+              </p>
+            ) : (
+              <ul data-testid="memo-destination-list" className="space-y-2">
+                {memoDestinations.map((entry, index) => {
+                  const isSelected = memoExampleDestination === entry;
+                  return (
+                    <li
+                      key={entry}
+                      data-testid="memo-destination-item"
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[hsl(var(--border))] px-3 py-2"
+                    >
+                      <button
+                        type="button"
+                        data-testid={`memo-destination-select-${index}`}
+                        aria-pressed={isSelected}
+                        onClick={() => setSelectedMemoDestination(entry)}
+                        className={`min-w-0 flex-1 break-all text-left font-mono text-xs ${
+                          isSelected ? "text-[hsl(var(--accent))]" : ""
+                        }`}
+                      >
+                        {entry}
+                      </button>
+                      <Button
+                        data-testid={`memo-destination-remove-${index}`}
+                        variant="ghost"
+                        size="sm"
+                        disabled={writeDisabled}
+                        onClick={() => handleRemoveMemoDestination(entry)}
+                      >
+                        Remove
+                      </Button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+
+          <div
+            data-testid="memo-rule-example"
+            className="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.25)] p-3 text-sm"
+          >
+            <p className="text-xs font-medium uppercase tracking-wider text-[hsl(var(--muted-foreground))]">
+              Memo rule example (no payment is sent)
+            </p>
+            {memoRuleExample ? (
+              <div className="mt-2 space-y-1">
+                <p className="break-all font-mono text-xs">{memoRuleExample.destination}</p>
+                <p className="text-[hsl(var(--muted-foreground))]">{memoRuleExample.message}</p>
+                {memoRuleExample.ruleCode ? (
+                  <p className="font-mono text-xs">
+                    Trigger: <span className="font-semibold">{memoRuleExample.ruleCode}</span>
+                  </p>
+                ) : null}
+              </div>
+            ) : (
+              <p className="mt-2 text-[hsl(var(--muted-foreground))]">
+                Select a destination from the list to preview how the memo rule responds.
+              </p>
+            )}
+          </div>
+        </CardContent>
+      </Card>
 
         <PolicyImportExport
           currentPolicy={policy}
@@ -1141,7 +1334,7 @@ function SimulationPanel({
   );
 }
 
-function PolicyDiff({ entryA, entryB }: { entryA: PolicyHistoryEntry; entryB: PolicyHistoryEntry }) {
+export function PolicyDiff({ entryA, entryB }: { entryA: PolicyHistoryEntry; entryB: PolicyHistoryEntry }) {
   const a = entryA.policy;
   const b = entryB.policy;
 
@@ -1205,6 +1398,11 @@ function PolicyDiff({ entryA, entryB }: { entryA: PolicyHistoryEntry; entryB: Po
         <ListDiffSection label="Blocked domains" a={a.blockedDomains} b={b.blockedDomains} />
         <ListDiffSection label="Allowed tools" a={a.allowedTools} b={b.allowedTools} />
         <ListDiffSection label="Blocked tools" a={a.blockedTools} b={b.blockedTools} />
+        <ListDiffSection
+          label="Memo-required destinations"
+          a={a.memoRequiredDestinations ?? []}
+          b={b.memoRequiredDestinations ?? []}
+        />
       </div>
     </div>
   );

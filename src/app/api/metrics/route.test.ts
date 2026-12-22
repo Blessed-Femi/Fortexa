@@ -3,6 +3,8 @@ import { NextRequest } from "next/server";
 
 import { AUTH_COOKIE_KEY, createSessionToken } from "@/lib/auth/session";
 import {
+  type MetricsSnapshot,
+  recordApiMetric,
   recordDecisionOutcome,
   recordRateLimitRejection,
   recordStellarSubmitResult,

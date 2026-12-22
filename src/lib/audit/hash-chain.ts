@@ -3,26 +3,55 @@ import { createHash } from "node:crypto";
 import type { AuditEntry } from "@/lib/types/domain";
 
 export const GENESIS_HASH = "0".repeat(64);
+export const DEFAULT_MAX_CHAIN_ROWS = 10_000;
+
+export type ChainBoundaries = {
+  firstEntryHash: string;
+  lastEntryHash: string;
+};
+
+export type ChainVerificationResult =
+  | {
+      valid: true;
+      checkedCount: number;
+      legacyCount: number;
+    }
+  | {
+      valid: false;
+      reason: string;
+      entryId?: string;
+      index?: number;
+      checkedCount: number;
+      legacyCount: number;
+    };
+
+export type VerifiedChain = {
+  result: ChainVerificationResult;
+  boundaries: ChainBoundaries | null;
+};
+
+export class AuditChainError extends Error {
+  constructor(
+    public readonly code: "audit_chain_row_cap_exceeded" | "audit_chain_verification_failed",
+    message: string,
+    public readonly details?: Record<string, unknown>,
+  ) {
+    super(message);
+    this.name = "AuditChainError";
+  }
+}
 
 function canonicalize(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map(canonicalize);
-  }
+  if (Array.isArray(value)) return value.map(canonicalize);
   if (value !== null && typeof value === "object") {
-    const obj = value as Record<string, unknown>;
+    const record = value as Record<string, unknown>;
     return Object.fromEntries(
-      Object.keys(obj)
-        .sort()
-        .map((key) => [key, canonicalize(obj[key])]),
+      Object.keys(record).sort().map((key) => [key, canonicalize(record[key])]),
     );
   }
   return value ?? null;
 }
 
-/**
- * Deterministic SHA-256 over the entry fields and the previous link.
- * Keys are sorted so the same entry hashes the same way from any store.
- */
 export function computeEntryHash(
   entry: Omit<AuditEntry, "entryHash"> & { previousHash: string },
 ): string {
@@ -37,42 +66,86 @@ export function computeEntryHash(
     stellarTxHash: entry.stellarTxHash ?? null,
     previousHash: entry.previousHash,
   };
-
-  return createHash("sha256").update(JSON.stringify(canonicalize(input)), "utf8").digest("hex");
+  return createHash("sha256")
+    .update(JSON.stringify(canonicalize(input)), "utf8")
+    .digest("hex");
 }
 
-/**
- * Verifies the integrity of a hash chain for a sequence of audit rows.
- * @param rows Array of audit rows to verify
- * @returns true if the hash chain is valid, false otherwise
- */
-export function verifyHashChain(rows: Array<{ hash: string; previousHash: string }>): boolean {
-  if (rows.length === 0) return true;
+export function getChainBoundaries(entries: AuditEntry[]): ChainBoundaries | null {
+  const hashed = entries
+    .filter((entry) => entry.entryHash && entry.previousHash)
+    .slice()
+    .sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+  if (hashed.length === 0) return null;
+  return {
+    firstEntryHash: hashed[0]!.entryHash!,
+    lastEntryHash: hashed[hashed.length - 1]!.entryHash!,
+  };
+}
 
-  for (let i = 1; i < rows.length; i++) {
-    const current = rows[i];
-    const previous = rows[i - 1];
-
-    if (current.previousHash !== previous.hash) {
+export function verifyHashChain(
+  entries: AuditEntry[],
+  boundaries?: ChainBoundaries | null,
+): ChainVerificationResult {
+  let legacyCount = 0;
+  const hashed = entries
+    .map((entry, originalIndex) => ({ entry, originalIndex }))
+    .filter(({ entry }) => {
+      if (entry.entryHash || entry.previousHash) return true;
+      legacyCount += 1;
       return false;
-    }
+    })
+    .sort((a, b) => a.entry.timestamp.localeCompare(b.entry.timestamp));
+
+  if (hashed.length === 0) {
+    return { valid: true, checkedCount: 0, legacyCount };
   }
 
-  return true;
+  if (
+    boundaries &&
+    (boundaries.firstEntryHash !== hashed[0]!.entry.entryHash ||
+      boundaries.lastEntryHash !== hashed[hashed.length - 1]!.entry.entryHash)
+  ) {
+    return {
+      valid: false,
+      reason: "chain boundary mismatch",
+      entryId: hashed[0]!.entry.id,
+      index: hashed[0]!.originalIndex,
+      checkedCount: 0,
+      legacyCount,
+    };
+  }
+
+  let previousHash = GENESIS_HASH;
+  for (let index = 0; index < hashed.length; index += 1) {
+    const { entry, originalIndex } = hashed[index]!;
+    if (entry.previousHash !== previousHash) {
+      return {
+        valid: false,
+        reason: "previousHash mismatch",
+        entryId: entry.id,
+        index: originalIndex,
+        checkedCount: index,
+        legacyCount,
+      };
+    }
+    const expectedHash = computeEntryHash({ ...entry, previousHash });
+    if (entry.entryHash !== expectedHash) {
+      return {
+        valid: false,
+        reason: "entryHash mismatch",
+        entryId: entry.id,
+        index: originalIndex,
+        checkedCount: index,
+        legacyCount,
+      };
+    }
+    previousHash = entry.entryHash!;
+  }
+
+  return { valid: true, checkedCount: hashed.length, legacyCount };
 }
 
-/**
- * Single entry point for verifiers that must agree with each other (the audit
- * export route and the integrity route).
- *
- * The row cap is enforced before verification so an over-cap export is refused
- * without hashing every row, and the returned `boundaries` are the exact ones
- * the chain was verified against so callers can echo them in the response.
- *
- * Throws {@link AuditChainError} with code `audit_chain_row_cap_exceeded` when
- * the row cap is exceeded. A broken chain is reported through `result.valid`
- * rather than thrown, so callers choose how to surface the verifier's reason.
- */
 export function verifyAuditChain(
   entries: AuditEntry[],
   options: { boundaries?: ChainBoundaries; maxRows?: number } = {},
@@ -85,6 +158,6 @@ export function verifyAuditChain(
       { maxRows, rowCount: entries.length },
     );
   }
-
-  return -1;
+  const result = verifyHashChain(entries, options.boundaries);
+  return { result, boundaries: getChainBoundaries(entries) };
 }

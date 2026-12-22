@@ -3,7 +3,11 @@ import { randomUUID } from "node:crypto";
 import { NextRequest } from "next/server";
 
 import { requireAuth } from "@/lib/auth/require-auth";
-import { decisionAmountStroops, evaluateDecision } from "@/lib/decision/engine";
+import {
+  buildPaymentComparisonFromQuoteInput,
+  decisionAmountStroops,
+  evaluateDecision,
+} from "@/lib/decision/engine";
 import { jsonWithRequestContext } from "@/lib/observability/http";
 import {
   getRequestLogContext,
@@ -16,6 +20,7 @@ import { recordDecisionOutcome } from "@/lib/observability/metrics";
 import { redactSensitiveFields } from "@/lib/observability/redact";
 import { demoScenarios } from "@/lib/scenarios/seed";
 import { rateLimitHeaders } from "@/lib/security/rate-limit";
+import { enforceRequestGate } from "@/lib/security/enforcement-gate";
 import {
   appendAuditEntry,
   consumeUsage,
@@ -26,6 +31,10 @@ import { getPolicyConfig } from "@/lib/storage/policy-store";
 import { buildPaymentQuoteFromDecision } from "@/lib/stellar/verify-payment-quote";
 import type { AuditEntry } from "@/lib/types/domain";
 import { decisionRequestSchema } from "@/lib/validation/schemas";
+import {
+  logValidationFailure,
+  toPublicValidationDetails,
+} from "@/lib/validation/errors";
 
 export async function POST(request: NextRequest) {
   const startedAtMs = Date.now();
@@ -38,9 +47,10 @@ export async function POST(request: NextRequest) {
       requestBody,
     });
 
-  // Read the body before consuming the rate budget so the gate can check the
-  // requested destination against the blocklist in the same atomic step.
-  const rawBody = (await request.json().catch(() => ({}))) as unknown;
+  // Read a bounded body before consuming the rate budget so the gate can check
+  // its destination and the route can reject oversized input consistently.
+  const bodyResult = await readJsonBody(request);
+  const rawBody = bodyResult.ok ? bodyResult.data : {};
 
   const rawDestination =
     typeof rawBody === "object" && rawBody !== null
@@ -65,7 +75,7 @@ export async function POST(request: NextRequest) {
     actionDomain: typeof rawActionDomain === "string" ? rawActionDomain : undefined,
   });
 
-  if (!rate.ok) {
+  if (!gate.ok) {
     logWarn("Decision route rate limited", context);
     return respond(request, {
       route: "/api/decision",
@@ -75,7 +85,7 @@ export async function POST(request: NextRequest) {
         error: gate.error,
         code: gate.code,
       },
-      headers: gateErrorHeaders(gate),
+      headers: gate.rate ? rateLimitHeaders(gate.rate) : undefined,
     });
   }
 
@@ -90,8 +100,27 @@ export async function POST(request: NextRequest) {
     }
 
     const userId = auth.session.userId;
+    if (!bodyResult.ok) {
+      return respond(request, {
+        route: "/api/decision",
+        startedAtMs,
+        status: bodyResult.status,
+        body: { error: bodyResult.error },
+        headers: rateLimitHeaders(rate),
+      });
+    }
 
-    const rawBody = (await request.json().catch(() => ({}))) as unknown;
+    const wallet = await getUserWallet(userId);
+    if (!wallet || "expired" in wallet) {
+      return respond(request, {
+        route: "/api/decision",
+        startedAtMs,
+        status: 401,
+        body: { error: "No active wallet mapping found for this user or wallet mapping is revoked." },
+        headers: rateLimitHeaders(rate),
+      });
+    }
+
     requestBody = rawBody;
     const parsedBody = decisionRequestSchema.safeParse(rawBody);
 
@@ -103,7 +132,7 @@ export async function POST(request: NextRequest) {
         status: 400,
         body: {
           error: "Invalid decision request body.",
-          details: parsedBody.error.flatten(),
+          details: toPublicValidationDetails(parsedBody.error),
         },
         headers: rateLimitHeaders(rate),
       });
@@ -140,6 +169,7 @@ export async function POST(request: NextRequest) {
       ? buildPaymentComparisonFromQuoteInput({
           destination: quoteInput.destination,
           memo: quoteInput.memo,
+          memoType: quoteInput.memoType,
           network: quoteInput.network,
           asset: quoteInput.asset,
           amountXLM: action.amountXLM,
@@ -182,6 +212,7 @@ export async function POST(request: NextRequest) {
                 destination: (body.paymentQuote || body.paymentQuoteInput)!.destination,
                 amountXLM: action.amountXLM,
                 memo: (body.paymentQuote || body.paymentQuoteInput)!.memo,
+                memoType: (body.paymentQuote || body.paymentQuoteInput)!.memoType,
                 actionId: action.id,
                 network: (body.paymentQuote || body.paymentQuoteInput)!.network,
               });

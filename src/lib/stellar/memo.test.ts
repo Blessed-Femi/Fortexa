@@ -29,12 +29,16 @@ vi.mock("@/lib/stellar/network-config", () => ({
 
 import { buildUnsignedPaymentTransaction } from "@/lib/stellar/client";
 import {
+  MEMO_INVALID_HASH_CODE,
+  MEMO_INVALID_ID_CODE,
   MEMO_MAX_BYTES,
   MEMO_TOO_LONG_CODE,
   MemoTooLongError,
   assertMemoWithinByteLimit,
+  canonicalizeMemoValue,
   isMemoWithinByteLimit,
   memoByteLength,
+  validateMemoValue,
 } from "@/lib/stellar/memo";
 import { toPublicValidationDetails } from "@/lib/validation/errors";
 import {
@@ -228,5 +232,152 @@ describe("buildUnsignedPaymentTransaction", () => {
 
     const tx = TransactionBuilder.fromXDR(xdr, Networks.TESTNET) as Transaction;
     expect(tx.memo.value?.toString()).toBe("Fortexa payment");
+  });
+
+  it("builds typed id and hash memos with the selected Stellar memo type", async () => {
+    const id = await buildUnsignedPaymentTransaction(
+      { ...request(), memo: "42", memoType: "id" },
+      SOURCE,
+    );
+    const idTx = TransactionBuilder.fromXDR(id.xdr, Networks.TESTNET) as Transaction;
+    expect(idTx.memo.type).toBe("id");
+    expect(idTx.memo.value).toBe("42");
+
+    const hex = "ab".repeat(32);
+    const hash = await buildUnsignedPaymentTransaction(
+      { ...request(), memo: hex.toUpperCase(), memoType: "hash" },
+      SOURCE,
+    );
+    const hashTx = TransactionBuilder.fromXDR(hash.xdr, Networks.TESTNET) as Transaction;
+    expect(hashTx.memo.type).toBe("hash");
+    expect((hashTx.memo.value as Buffer).toString("hex")).toBe(hex);
+
+    const ret = await buildUnsignedPaymentTransaction(
+      { ...request(), memo: `0x${hex}`, memoType: "return" },
+      SOURCE,
+    );
+    const retTx = TransactionBuilder.fromXDR(ret.xdr, Networks.TESTNET) as Transaction;
+    expect(retTx.memo.type).toBe("return");
+    expect((retTx.memo.value as Buffer).toString("hex")).toBe(hex);
+  });
+
+  it("rejects an invalid typed memo before touching Horizon", async () => {
+    horizon.serverCtor.mockClear();
+    await expect(
+      buildUnsignedPaymentTransaction(
+        { ...request(), memo: "not-a-number", memoType: "id" },
+        SOURCE,
+      ),
+    ).rejects.toMatchObject({ code: MEMO_INVALID_ID_CODE });
+    await expect(
+      buildUnsignedPaymentTransaction(
+        { ...request(), memo: "abcd", memoType: "hash" },
+        SOURCE,
+      ),
+    ).rejects.toMatchObject({ code: MEMO_INVALID_HASH_CODE });
+    expect(horizon.serverCtor).not.toHaveBeenCalled();
+  });
+});
+
+describe("typed memo validation", () => {
+  it("counts text memos in UTF-8 bytes at the exact boundary", () => {
+    expect(validateMemoValue("text", "é".repeat(14))).toMatchObject({
+      ok: true,
+      type: "text",
+      byteLength: 28,
+      maxBytes: 28,
+    });
+    expect(validateMemoValue("text", `${"a".repeat(27)}é`)).toMatchObject({
+      ok: false,
+      code: MEMO_TOO_LONG_CODE,
+      byteLength: 29,
+    });
+  });
+
+  it("accepts unsigned 64-bit ids, strips leading zeros and rejects overflow", () => {
+    expect(validateMemoValue("id", "00042")).toMatchObject({
+      ok: true,
+      canonicalValue: "42",
+    });
+    expect(validateMemoValue("id", "18446744073709551615").ok).toBe(true);
+    expect(validateMemoValue("id", "18446744073709551616")).toMatchObject({
+      ok: false,
+      code: MEMO_INVALID_ID_CODE,
+    });
+    expect(validateMemoValue("id", "-1")).toMatchObject({
+      ok: false,
+      code: MEMO_INVALID_ID_CODE,
+    });
+  });
+
+  it("canonicalizes 32-byte hex hashes for hash and return memos", () => {
+    const upper = "AB".repeat(32);
+    expect(validateMemoValue("hash", `0x${upper}`)).toMatchObject({
+      ok: true,
+      canonicalValue: "ab".repeat(32),
+      maxBytes: 32,
+    });
+    expect(validateMemoValue("return", upper)).toMatchObject({
+      ok: true,
+      canonicalValue: "ab".repeat(32),
+    });
+    expect(validateMemoValue("hash", "ab".repeat(31))).toMatchObject({
+      ok: false,
+      code: MEMO_INVALID_HASH_CODE,
+    });
+    expect(validateMemoValue("return", "zz".repeat(32))).toMatchObject({
+      ok: false,
+      code: MEMO_INVALID_HASH_CODE,
+    });
+    expect(canonicalizeMemoValue("hash", `0x${upper}`)).toBe("ab".repeat(32));
+  });
+
+  it("rejects invalid typed memo values in request schemas with safe codes", () => {
+    const id = stellarBuildPaymentRequestSchema.safeParse({
+      auditEntryId: AUDIT_ENTRY_ID,
+      destination: DESTINATION,
+      amountXLM: "1.5",
+      memo: "secret-text-not-an-id",
+      memoType: "id",
+    });
+    expect(id.success).toBe(false);
+    if (!id.success) {
+      const details = toPublicValidationDetails(id.error);
+      expect(details.fieldErrors.memo).toEqual([MEMO_INVALID_ID_CODE]);
+      expect(JSON.stringify(details)).not.toContain("secret-text-not-an-id");
+    }
+
+    const hash = stellarBuildPaymentRequestSchema.safeParse({
+      auditEntryId: AUDIT_ENTRY_ID,
+      destination: DESTINATION,
+      amountXLM: "1.5",
+      memo: "AB".repeat(32),
+      memoType: "hash",
+    });
+    expect(hash.success).toBe(true);
+
+    const badHash = stellarBuildPaymentRequestSchema.safeParse({
+      auditEntryId: AUDIT_ENTRY_ID,
+      destination: DESTINATION,
+      amountXLM: "1.5",
+      memo: "abcd",
+      memoType: "hash",
+    });
+    expect(badHash.success).toBe(false);
+    if (!badHash.success) {
+      expect(badHash.error.flatten().fieldErrors.memo).toEqual([MEMO_INVALID_HASH_CODE]);
+    }
+
+    const quote = decisionRequestSchema.safeParse({
+      paymentQuoteInput: {
+        destination: DESTINATION,
+        memo: "not-an-id",
+        memoType: "id",
+      },
+    });
+    expect(quote.success).toBe(false);
+    if (!quote.success) {
+      expect(JSON.stringify(quote.error.issues)).toContain(MEMO_INVALID_ID_CODE);
+    }
   });
 });

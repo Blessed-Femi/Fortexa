@@ -39,6 +39,10 @@ vi.mock("@stellar/stellar-sdk", async () => {
 });
 
 vi.mock("@/lib/decision/engine", () => ({
+  buildPaymentComparisonFromQuoteInput: vi.fn(() => undefined),
+  decisionAmountStroops: vi.fn((amountXLM: number) =>
+    String(Math.round(amountXLM * 10_000_000)),
+  ),
   evaluateDecision: vi.fn(async () => ({
     decision: "APPROVE",
     explanation: "Fixture decision",

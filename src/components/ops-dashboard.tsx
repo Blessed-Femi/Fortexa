@@ -46,6 +46,20 @@ type IntegrityResponse = {
 
 type MetricsResponse = Omit<MetricsSnapshot, "timestamp"> & { timestamp?: string | null };
 
+type MigrationDiagnosticsResponse = {
+  configured: boolean;
+  ready: boolean;
+  readFailed: boolean;
+  applied: string[];
+  pending: string[];
+  unexpected: string[];
+  unreadable: string[];
+  truncated: boolean;
+  expectedCount: number;
+  recordedCount: number;
+  checkedAt?: string;
+};
+
 type AuditExportResponse = {
   scope: "all";
   exportedBy: string;
@@ -152,8 +166,12 @@ export function OpsDashboard({ initialMetrics }: { initialMetrics?: MetricsRespo
   const [loading, setLoading] = useState(true);
   const [txLoading, setTxLoading] = useState(true);
   const [integrityLoading, setIntegrityLoading] = useState(true);
+  const [migrationDiagnostics, setMigrationDiagnostics] = useState<MigrationDiagnosticsResponse | null>(null);
+  const [migrationLoading, setMigrationLoading] = useState(true);
+  const [migrationError, setMigrationError] = useState<string | null>(null);
 
   useEffect(() => {
+    let migrationRequestSeq = 0;
     let cancelled = false;
 
     async function loadTxCount() {
@@ -260,11 +278,42 @@ export function OpsDashboard({ initialMetrics }: { initialMetrics?: MetricsRespo
       void loadTxCount();
     }
 
+    async function loadMigrationDiagnostics() {
+      const requestSeq = ++migrationRequestSeq;
+
+      try {
+        const response = await fetch("/api/ops/migrations", { cache: "no-store" });
+
+        if (!response.ok) {
+          throw new Error("Failed to fetch migration diagnostics.");
+        }
+
+        const payload = (await response.json()) as MigrationDiagnosticsResponse;
+        if (cancelled || requestSeq !== migrationRequestSeq) {
+          return;
+        }
+
+        setMigrationDiagnostics(payload);
+        setMigrationError(null);
+      } catch {
+        if (cancelled || requestSeq !== migrationRequestSeq) {
+          return;
+        }
+        setMigrationError("Migration diagnostics are unavailable right now.");
+      } finally {
+        if (!cancelled && requestSeq === migrationRequestSeq) {
+          setMigrationLoading(false);
+        }
+      }
+    }
+
     void loadCore();
     void loadIntegrity();
+    void loadMigrationDiagnostics();
     const interval = window.setInterval(() => {
       void loadCore();
       void loadIntegrity();
+      void loadMigrationDiagnostics();
     }, 8000);
 
     return () => {
@@ -483,6 +532,87 @@ export function OpsDashboard({ initialMetrics }: { initialMetrics?: MetricsRespo
               </>
             ) : (
               <p>Set FORTEXA_BLOCKLIST_URL to enable threat-intel feed.</p>
+            )}
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <CardDescription>Schema Migrations</CardDescription>
+            <CardTitle className="flex items-center gap-2 text-2xl" data-testid="ops-migration-status">
+              {migrationDiagnostics?.configured ? (
+                migrationDiagnostics.ready ? (
+                  <CheckCircle2 aria-hidden="true" className="h-5 w-5 text-emerald-300" />
+                ) : (
+                  <AlertTriangle aria-hidden="true" className="h-5 w-5 text-amber-300" />
+                )
+              ) : (
+                <Database aria-hidden="true" className="h-5 w-5 text-[hsl(var(--muted-foreground))]" />
+              )}
+              {migrationError
+                ? "Unavailable"
+                : migrationLoading
+                  ? "Loading"
+                  : migrationDiagnostics
+                    ? !migrationDiagnostics.configured
+                      ? "File storage"
+                      : migrationDiagnostics.readFailed
+                        ? "Unreadable"
+                        : migrationDiagnostics.ready
+                          ? "Up to date"
+                          : "Pending"
+                    : "Unknown"}
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-2 text-sm text-[hsl(var(--muted-foreground))]" data-testid="ops-migration-diagnostics">
+            {migrationError ? (
+              <p className="text-amber-300">{migrationError}</p>
+            ) : migrationDiagnostics ? (
+              !migrationDiagnostics.configured ? (
+                <p>Database storage is not configured; file storage mode is active.</p>
+              ) : migrationDiagnostics.readFailed ? (
+                <p>The migration registry could not be read. No changes were attempted.</p>
+              ) : (
+                <>
+                  <p>
+                    Applied: <span className="text-white">{migrationDiagnostics.applied.length}</span> /{" "}
+                    {migrationDiagnostics.expectedCount}
+                  </p>
+                  {migrationDiagnostics.pending.length > 0 ? (
+                    <div className="rounded-md border border-amber-400/40 bg-amber-500/10 p-2 text-amber-200">
+                      <p className="font-medium">Pending revisions</p>
+                      <ul className="mt-1 list-disc pl-4 font-mono text-xs">
+                        {migrationDiagnostics.pending.map((id) => (
+                          <li key={id}>{id}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  ) : null}
+                  {migrationDiagnostics.unexpected.length > 0 ? (
+                    <div className="rounded-md border border-red-400/40 bg-red-500/10 p-2 text-red-300">
+                      <p className="font-medium">Unexpected recorded revisions</p>
+                      <ul className="mt-1 list-disc pl-4 font-mono text-xs">
+                        {migrationDiagnostics.unexpected.map((id) => (
+                          <li key={id}>{id}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  ) : null}
+                  {migrationDiagnostics.unreadable.length > 0 ? (
+                    <p className="text-red-300">
+                      Unreadable recorded rows: {migrationDiagnostics.unreadable.join(", ")}
+                    </p>
+                  ) : null}
+                  {migrationDiagnostics.truncated ? (
+                    <p className="text-amber-300">Diagnostics were truncated to a bounded list.</p>
+                  ) : null}
+                  {migrationDiagnostics.checkedAt ? (
+                    <p>Checked: {new Date(migrationDiagnostics.checkedAt).toLocaleString()}</p>
+                  ) : null}
+                </>
+              )
+            ) : (
+              <p>Waiting for migration diagnostics.</p>
             )}
           </CardContent>
         </Card>

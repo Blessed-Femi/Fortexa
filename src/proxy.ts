@@ -4,6 +4,7 @@ import type { NextRequest } from "next/server";
 import { requestIdFor } from "@/lib/http/request-id";
 import { AUTH_COOKIE_KEY, verifySessionToken } from "@/lib/auth/session";
 import { applySecurityHeaders } from "@/lib/security/headers";
+import { isSessionRevokedLocally } from "@/lib/auth/session-revocation";
 
 const PROTECTED_PREFIXES = [
   "/dashboard",
@@ -27,7 +28,8 @@ function hasValidSession(request: NextRequest) {
   if (!token) {
     return false;
   }
-  return Boolean(verifySessionToken(token));
+  const session = verifySessionToken(token);
+  return Boolean(session && !isSessionRevokedLocally(session.sid));
 }
 
 export function proxy(request: NextRequest) {

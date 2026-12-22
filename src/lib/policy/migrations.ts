@@ -220,6 +220,7 @@ export function parseStoredPolicy(raw: unknown): PolicyParseResult {
         version: CURRENT_POLICY_SCHEMA_VERSION,
       };
     }
+
     return formatFailure(strict.error, null);
   }
 
@@ -302,5 +303,50 @@ export function parseStoredPolicy(raw: unknown): PolicyParseResult {
     policy: migrated.data,
     migrations,
     version: declaredVersion,
+  };
+}
+
+export function migratePolicy(
+  raw: unknown,
+): (PolicyParseSuccess & { failedVersion?: never }) | (PolicyParseFailure & { failedVersion: number | null }) {
+  if (!isPlainObject(raw)) {
+    const result = parseStoredPolicy(raw);
+    return result.ok ? result : { ...result, failedVersion: result.version ?? null };
+  }
+  const declared = raw.version ?? raw.schemaVersion ?? 0;
+  if (
+    typeof declared !== "number" ||
+    !Number.isInteger(declared) ||
+    declared < 0 ||
+    declared > CURRENT_POLICY_SCHEMA_VERSION
+  ) {
+    return {
+      ok: false,
+      error: `Unknown policy schema version ${String(declared)}.`,
+      issues: [],
+      version: typeof declared === "number" ? declared : null,
+      failedVersion: typeof declared === "number" ? declared : null,
+    };
+  }
+  const { version: _legacyVersion, schemaVersion: _schemaVersion, ...fields } = raw;
+  const migrated = policyConfigSchema.safeParse({ ...defaultPolicyConfig, ...fields });
+  if (!migrated.success) {
+    const issues = migrated.error.issues.map((issue) => ({
+      path: issue.path.map(String).join(".") || "<root>",
+      message: issue.message,
+    }));
+    return {
+      ok: false,
+      error: `Policy migration failed: ${issues.map((issue) => `${issue.path}: ${issue.message}`).join("; ")}`,
+      issues,
+      version: declared,
+      failedVersion: declared,
+    };
+  }
+  return {
+    ok: true,
+    policy: migrated.data,
+    migrations: [],
+    version: declared,
   };
 }

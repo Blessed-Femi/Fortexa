@@ -286,3 +286,149 @@ describe("DecisionConsole wallet signing", () => {
     expect(freighter.signTransaction).toHaveBeenCalledTimes(2);
   });
 });
+
+describe("DecisionConsole memo validation", () => {
+  const MEMO_TYPE_SLOT = 25;
+  const MEMO_CONTENT_SLOT = 26;
+  const MEMO_ERROR_SLOT = 27;
+  const MEMO_INPUT_REF = 2;
+
+  function findMemoEditor(node: unknown): Tree | undefined {
+    if (Array.isArray(node)) {
+      for (const child of node) {
+        const hit = findMemoEditor(child);
+        if (hit) return hit;
+      }
+      return undefined;
+    }
+    if (node && typeof node === "object" && "props" in (node as Tree)) {
+      const tree = node as Tree;
+      if (typeof tree.props?.onValueChange === "function") {
+        return tree;
+      }
+      return findMemoEditor(tree.props?.children);
+    }
+    return undefined;
+  }
+
+  it("carries the validated typed memo into the decision review", async () => {
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        result: { decision: "APPROVE" },
+        auditEntry: {
+          id: "audit-memo",
+          paymentQuote: {
+            destination: DESTINATION,
+            amountXLM: "5",
+            asset: "native",
+            memo: "42",
+            memoType: "id",
+            network: "testnet",
+          },
+        },
+        usage: { spentXLM: 0, toolCalls: 1 },
+      }),
+    });
+
+    renderConsole();
+    states[STEP] = 2;
+    states[DESTINATION_SLOT] = DESTINATION;
+    states[MEMO_TYPE_SLOT] = "id";
+    states[MEMO_CONTENT_SLOT] = "00042";
+    const tree = renderConsole();
+    const button = findClickable(tree, "Run evaluation");
+    await (button!.props!.onClick as () => Promise<void>)();
+    await flush();
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const body = JSON.parse(
+      (fetchMock.mock.calls[0]![1] as { body: string }).body,
+    ) as { paymentQuoteInput: { memo: string; memoType: string } };
+    expect(body.paymentQuoteInput.memo).toBe("42");
+    expect(body.paymentQuoteInput.memoType).toBe("id");
+    expect(states[AUDIT_ENTRY_ID]).toBe("audit-memo");
+    expect(states[STEP]).toBe(4);
+  });
+
+  it("blocks evaluation on an invalid typed memo, focuses the field and does not call the server", async () => {
+    renderConsole();
+    refs[MEMO_INPUT_REF].current = { focus: vi.fn() };
+    states[STEP] = 2;
+    states[DESTINATION_SLOT] = DESTINATION;
+    states[MEMO_TYPE_SLOT] = "hash";
+    states[MEMO_CONTENT_SLOT] = "not-hex";
+    const tree = renderConsole();
+    const button = findClickable(tree, "Run evaluation");
+    await (button!.props!.onClick as () => Promise<void>)();
+    await flush();
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(String(states[MEMO_ERROR_SLOT])).toContain("64 hexadecimal");
+    expect((refs[MEMO_INPUT_REF].current as { focus: ReturnType<typeof vi.fn> }).focus).toHaveBeenCalledTimes(1);
+  });
+
+  it("surfaces server memo validation safely without echoing the memo value", async () => {
+    fetchMock.mockResolvedValueOnce({
+      ok: false,
+      status: 400,
+      json: async () => ({
+        error: "Invalid decision request body.",
+        details: { fieldErrors: { memo: ["memo_too_long"] } },
+      }),
+    });
+
+    renderConsole();
+    refs[MEMO_INPUT_REF].current = { focus: vi.fn() };
+    states[STEP] = 2;
+    states[DESTINATION_SLOT] = DESTINATION;
+    states[MEMO_CONTENT_SLOT] = "safe-reviewed-memo";
+    const tree = renderConsole();
+    const button = findClickable(tree, "Run evaluation");
+    await (button!.props!.onClick as () => Promise<void>)();
+    await flush();
+
+    const error = String(states[MEMO_ERROR_SLOT]);
+    expect(error).toBe("Memo is too long for its type.");
+    expect(error).not.toContain("safe-reviewed-memo");
+    expect((refs[MEMO_INPUT_REF].current as { focus: ReturnType<typeof vi.fn> }).focus).toHaveBeenCalledTimes(1);
+  });
+
+  it("invalidates a prior review when memo type or content changes", async () => {
+    renderConsole();
+    states[STEP] = 4;
+    states[DECISION_DATA] = {
+      result: { decision: "APPROVE" },
+      auditEntry: { id: "audit-1" },
+      usage: { spentXLM: 0, toolCalls: 1 },
+    };
+    states[AUDIT_ENTRY_ID] = "audit-1";
+    states[UNSIGNED_XDR_SLOT] = UNSIGNED_XDR;
+    states[MEMO_CONTENT_SLOT] = "fortexa:old";
+    const tree = renderConsole();
+    const editor = findMemoEditor(tree);
+    expect(editor).toBeDefined();
+
+    (editor!.props!.onValueChange as (value: string) => void)("fortexa:new");
+    expect(states[MEMO_CONTENT_SLOT]).toBe("fortexa:new");
+    expect(states[DECISION_DATA]).toBeNull();
+    expect(states[AUDIT_ENTRY_ID]).toBeNull();
+    expect(states[UNSIGNED_XDR_SLOT]).toBe("");
+    expect(states[STEP]).toBe(2);
+
+    states[DECISION_DATA] = {
+      result: { decision: "APPROVE" },
+      auditEntry: { id: "audit-2" },
+      usage: { spentXLM: 0, toolCalls: 1 },
+    };
+    states[AUDIT_ENTRY_ID] = "audit-2";
+    states[STEP] = 4;
+    const again = findMemoEditor(renderConsole());
+    (again!.props!.onTypeChange as (type: string) => void)("hash");
+    expect(states[MEMO_TYPE_SLOT]).toBe("hash");
+    expect(states[DECISION_DATA]).toBeNull();
+    expect(states[AUDIT_ENTRY_ID]).toBeNull();
+    expect(states[STEP]).toBe(2);
+  });
+});

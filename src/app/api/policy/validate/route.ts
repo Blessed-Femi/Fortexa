@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 
 import { DuplicateRuleError, validateNoDuplicateRules } from "@/lib/policy/engine";
 import { policyConfigSchema } from "@/lib/validation/schemas";
+import { toPublicValidationDetails } from "@/lib/validation/errors";
 import { securityHeadersForRequest } from "@/lib/security/headers";
 
 /**
@@ -41,6 +42,7 @@ export async function POST(request: NextRequest) {
         {
           valid: false,
           errors: errors.map((e) => `${e.path}: ${e.message}`),
+          fieldErrors: toPublicValidationDetails(result.error).fieldErrors,
         },
         { status: 400, headers: securityHeadersForRequest(request) }
       );
@@ -58,6 +60,7 @@ export async function POST(request: NextRequest) {
             code: "DUPLICATE_RULE_IDENTIFIER",
             field: error.field,
             duplicateValue: error.value,
+            fieldErrors: { [error.field]: [error.message] },
           },
           { status: 422, headers: securityHeadersForRequest(request) }
         );

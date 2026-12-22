@@ -53,3 +53,18 @@ export function redactSecrets<T extends { details: unknown }>(row: T): T {
     details: redactObject(row.details)
   };
 }
+
+export function redactAuditExportPayload<T>(payload: T): T {
+  return redactObject(payload) as T;
+}
+
+export function redactAuditExportEntriesByUser<T>(
+  entriesByUser: Record<string, T[]>,
+): Record<string, T[]> {
+  return Object.fromEntries(
+    Object.entries(entriesByUser).map(([userId, entries]) => [
+      userId,
+      entries.map((entry) => redactObject(entry) as T),
+    ]),
+  );
+}

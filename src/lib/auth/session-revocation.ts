@@ -46,12 +46,17 @@ export async function isSessionRevoked(sessionId: string) {
   return Boolean(shared && shared.expiresAtMs > Date.now());
 }
 
+export function isSessionRevokedLocally(sessionId: string): boolean {
+  const local = revokedSessions.get(sessionId);
+  return Boolean(local && local.expiresAtMs > Date.now());
+}
+
 /**
  * The session for this request if its token verifies and its session id has
  * not been revoked. Cookie presence, or even a valid signature, is not enough.
  */
 export async function getActiveSessionFromRequest(request: NextRequest): Promise<AuthSession | null> {
-  const session = getSessionFromRequest(request);
+  const session = getSessionFromRequest(request, { allowStaleGeneration: true });
   if (!session) {
     return null;
   }

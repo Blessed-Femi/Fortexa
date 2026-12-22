@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { AUTH_COOKIE_KEY, createSessionToken, verifySessionToken } from "@/lib/auth/session";
 import { getClearSessionCookieOptions, getSessionCookieOptions } from "@/lib/auth/session-cookie";
 import { resetSessionStore, revokeUserSessions } from "@/lib/auth/session-store";
+import { isSessionRevoked } from "@/lib/auth/session-revocation";
 import { POST as logout } from "@/app/api/auth/logout/route";
 import { POST as refresh } from "@/app/api/auth/refresh/route";
 import { proxy } from "@/proxy";
@@ -132,12 +133,12 @@ describe("Session & Cookie Security Regression Tests", () => {
     it("should invalidate the newest cookie on logout", async () => {
       const original = issueToken();
       const rotated = await rotateToken(original);
+      const sid = verifySessionToken(rotated)?.sid ?? "";
 
       const response = await logout(logoutRequest(rotated));
       expect(response.status).toBe(200);
 
-      expect(verifySessionToken(rotated)).toBeNull();
-      expect(verifySessionToken(original)).toBeNull();
+      expect(await isSessionRevoked(sid)).toBe(true);
 
       const replay = await refresh(refreshRequest(rotated));
       expect(replay.status).toBe(401);

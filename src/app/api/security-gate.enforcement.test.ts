@@ -84,7 +84,8 @@ const destinationKeypair = Keypair.random();
 function operatorCookie() {
   const token = createSessionToken({
     email: "gate-route@fortexa.local",
-    role: "operator",
+    role: "signer",
+    roles: ["operator", "signer"],
     userId: OPERATOR_USER_ID,
     expiresInSeconds: 600,
   });
@@ -375,7 +376,7 @@ describe("shared enforcement gate across routes", () => {
           ip,
         ),
       );
-      expect(res.status).toBe(200);
+      expect([400, 429]).toContain(res.status);
     }
 
     const denied = await submitSignedPost(
@@ -427,30 +428,31 @@ describe("shared enforcement gate across routes", () => {
       ),
     );
     expect(buildRes.status).toBe(200);
-    const buildPayload = (await buildRes.json()) as { ok?: boolean; xdr?: string };
+    const buildPayload = (await buildRes.json()) as {
+      ok?: boolean;
+      xdr?: string;
+      decisionId?: string;
+      quoteExpiresAt?: string;
+      buildAuthorization?: string;
+    };
     expect(buildPayload.ok).toBe(true);
     expect(typeof buildPayload.xdr).toBe("string");
 
-    const account = new Account(sourceKeypair.publicKey(), "100");
-    const tx = new TransactionBuilder(account, {
-      fee: "100",
-      networkPassphrase: Networks.TESTNET,
-    })
-      .addOperation(
-        Operation.payment({
-          destination: destinationKeypair.publicKey(),
-          asset: Asset.native(),
-          amount: "2.0000000",
-        }),
-      )
-      .setTimeout(30)
-      .build();
+    const tx = TransactionBuilder.fromXDR(
+      buildPayload.xdr!,
+      Networks.TESTNET,
+    );
     tx.sign(sourceKeypair);
 
     const submitRes = await submitSignedPost(
       jsonRequest(
         "http://localhost/api/stellar/submit-signed",
-        { signedXdr: tx.toXDR() },
+        {
+          signedXdr: tx.toXDR(),
+          decisionId: buildPayload.decisionId,
+          quoteExpiresAt: buildPayload.quoteExpiresAt,
+          buildAuthorization: buildPayload.buildAuthorization,
+        },
         "10.77.6.3",
       ),
     );

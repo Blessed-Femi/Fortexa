@@ -28,6 +28,7 @@ const {
   DEFAULT_GROQ_TIMEOUT_MS,
 } = await import("@/lib/ai/groq");
 const { PLAN_ERRORS, PLAN_ERROR_MESSAGES, PlanError } = await import("@/lib/ai/plan-errors");
+type PlanErrorInstance = InstanceType<typeof PlanError>;
 const { POST } = await import("@/app/api/agent/plan/route");
 
 const VALID_ACTION = {
@@ -167,8 +168,8 @@ describe("AI planning abort timeout & error mapping", () => {
       }
 
       expect(caught).toBeInstanceOf(PlanError);
-      expect((caught as PlanError).code).toBe(PLAN_ERRORS.PROVIDER_UNAVAILABLE);
-      expect((caught as PlanError).message).toMatch(/timed out/i);
+      expect((caught as PlanErrorInstance).code).toBe(PLAN_ERRORS.PROVIDER_UNAVAILABLE);
+      expect((caught as PlanErrorInstance).message).toMatch(/timed out/i);
     });
 
     it("maps fetch TimeoutError to PLAN_PROVIDER_UNAVAILABLE PlanError", async () => {
@@ -185,8 +186,8 @@ describe("AI planning abort timeout & error mapping", () => {
       }
 
       expect(caught).toBeInstanceOf(PlanError);
-      expect((caught as PlanError).code).toBe(PLAN_ERRORS.PROVIDER_UNAVAILABLE);
-      expect((caught as PlanError).message).toMatch(/timed out/i);
+      expect((caught as PlanErrorInstance).code).toBe(PLAN_ERRORS.PROVIDER_UNAVAILABLE);
+      expect((caught as PlanErrorInstance).message).toMatch(/timed out/i);
     });
 
     it("maps timeout failures to HTTP 422 with PLAN_PROVIDER_UNAVAILABLE in the plan route", async () => {

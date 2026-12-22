@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-import { withMemoByteLimit } from "@/lib/stellar/memo";
+import { MEMO_TYPES, validateMemoValue, type MemoType } from "@/lib/stellar/memo";
 import { parseXlmNumberToStroops } from "@/lib/stellar/stroops";
 import {
   isValidPaymentAmountNumber,
@@ -57,7 +57,9 @@ const agentActionShape = {
   kind: actionKindSchema,
   target: z.string().min(3).max(400),
   domain: z.string().min(3).max(255),
-  amountXLM: z.number().positive().max(100000),
+  amountXLM: z.number().positive().max(100000).refine(withinAssetDecimals, {
+    message: ASSET_DECIMAL_ERROR,
+  }),
   tool: z.string().min(1).max(120).optional(),
   outputPreview: z.string().min(1).max(2000).optional(),
   metadata: z.record(z.string(), metadataValueSchema).optional(),
@@ -77,18 +79,36 @@ export const stellarPublicKeySchema = z
   .min(56)
   .max(56);
 
-const paymentQuoteInputSchema = z.object({
+const MEMO_TYPE_FIELD = z.enum(MEMO_TYPES).optional();
+
+type MemoFields = { memo?: string; memoType?: MemoType };
+
+function validateMemoFields(data: MemoFields, ctx: { addIssue: (issue: { code: "custom"; path: (string | number)[]; message: string }) => void }) {
+  if (data.memo === undefined) {
+    return;
+  }
+  const result = validateMemoValue(data.memoType ?? "text", data.memo);
+  if (!result.ok) {
+    ctx.addIssue({ code: "custom", path: ["memo"], message: result.code });
+  }
+}
+
+const paymentQuoteInputSchemaBase = z.object({
   destination: stellarPublicKeySchema,
-  memo: withMemoByteLimit(z.string()).optional(),
+  memo: z.string().optional(),
+  memoType: MEMO_TYPE_FIELD,
   network: z.enum(["testnet"]).default("testnet"),
   asset: z.enum(["native"]).default("native"),
 });
+
+const paymentQuoteInputSchema = paymentQuoteInputSchemaBase.superRefine(validateMemoFields);
 
 export const decisionRequestSchema = z
   .object({
     scenarioId: z.string().min(1).max(120).optional(),
     action: agentActionSchema.optional(),
     approvedByHuman: z.boolean().optional(),
+    paymentQuote: paymentQuoteInputSchema.optional(),
     paymentQuoteInput: paymentQuoteInputSchema.optional(),
   })
   .refine(
@@ -109,17 +129,15 @@ export const stellarSetupRequestSchema = z.object({
   provider: z.string().trim().min(1).max(60).optional(),
 });
 
-export const stellarBuildPaymentRequestSchema = z.object({
+const stellarBuildPaymentRequestSchemaBase = z.object({
   auditEntryId: z.string().uuid(),
   destination: stellarPublicKeySchema,
-  amountXLM: z
-    .string()
-    .regex(
-      /^\d+(\.\d{1,7})?$/,
-      "amountXLM must be a positive decimal string with up to 7 decimals",
-    ),
+  amountXLM: z.string().refine(isValidPaymentAmountString, {
+    message: PAYMENT_AMOUNT_ERROR,
+  }),
   asset: z.enum(["native"]).default("native"),
-  memo: withMemoByteLimit(z.string()).optional(),
+  memo: z.string().optional(),
+  memoType: MEMO_TYPE_FIELD,
   network: z.enum(["testnet"]).default("testnet"),
   /**
    * Optional epoch-millisecond timestamp the client attaches to this
@@ -130,13 +148,17 @@ export const stellarBuildPaymentRequestSchema = z.object({
   requestTimestampMs: z.number().finite().optional(),
 });
 
-const decisionReceiptSchema = z.object({
+export const stellarBuildPaymentRequestSchema =
+  stellarBuildPaymentRequestSchemaBase.superRefine(validateMemoFields);
+
+const decisionReceiptSchemaBase = z.object({
   destination: stellarPublicKeySchema,
   amountXLM: z.string().refine(isValidPaymentAmountString, {
     message: PAYMENT_AMOUNT_ERROR,
   }),
   asset: z.enum(["native"]).default("native"),
-  memo: withMemoByteLimit(z.string().min(1)),
+  memo: z.string().min(1),
+  memoType: MEMO_TYPE_FIELD,
   network: z.enum(["testnet"]).default("testnet"),
   receiptHash: z
     .string()
@@ -144,10 +166,24 @@ const decisionReceiptSchema = z.object({
     .optional(),
 });
 
+const decisionReceiptSchema = decisionReceiptSchemaBase.superRefine(validateMemoFields);
+
 export const stellarSubmitSignedRequestSchema = z.object({
   signedXdr: z.string().min(20).max(120000),
-  decisionReceipt: decisionReceiptSchema,
+  decisionId: z.string().uuid().optional(),
+  auditEntryId: z.string().uuid().optional(),
+  quoteExpiresAt: z.string().datetime().optional(),
+  buildAuthorization: z.string().min(1).max(2048).optional(),
+  decisionReceipt: decisionReceiptSchema.optional(),
   idempotencyKey: idempotencyKeySchema.optional(),
+}).superRefine((data, ctx) => {
+  if (data.auditEntryId) return;
+  if (data.decisionId && data.quoteExpiresAt && data.buildAuthorization) return;
+  ctx.addIssue({
+    code: "custom",
+    path: ["decisionId"],
+    message: "Required",
+  });
 });
 
 export const agentPlanRequestSchema = z.object({
@@ -188,7 +224,22 @@ export const policyConfigSchema = z.object({
     start: z.number().int().min(0).max(23),
     end: z.number().int().min(0).max(23),
   }),
-  memoRequiredDestinations: z.array(z.string().min(3).max(56)).default([]),
+  memoRequiredDestinations: z
+    .array(
+      z
+        .string()
+        .trim()
+        .transform((value) => value.toUpperCase())
+        .pipe(
+          z
+            .string()
+            .regex(/^G[A-Z2-7]{55}$/u, {
+              message: "Memo-required destination must be a valid Stellar public key.",
+            }),
+        ),
+    )
+    .optional()
+    .transform((items) => (items ? Array.from(new Set(items)) : undefined)),
 });
 
 export const policyRollbackSchema = z.object({

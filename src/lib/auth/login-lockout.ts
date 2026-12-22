@@ -31,7 +31,10 @@ function nowMs() {
 }
 
 function getMaxAttempts() {
-  return parseBoundedInteger(process.env.FORTEXA_AUTH_MAX_ATTEMPTS, {
+  const value =
+    process.env.FORTEXA_AUTH_MAX_ATTEMPTS ??
+    process.env.FORTEXA_AUTH_MAX_ATTEMPS;
+  return parseBoundedInteger(value, {
     min: 1,
     max: 1000,
     fallback: 5,

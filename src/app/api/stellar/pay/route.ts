@@ -1,11 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
 
 import { requireAuth } from "@/lib/auth/require-auth";
+import { isLoginAuthorizationPayload } from "@/lib/auth/wallet-challenge";
 import { checkBlocklist } from "@/lib/security/blocklist";
 import { consumeRateLimit, rateLimitHeaders } from "@/lib/security/rate-limit";
 import { securityHeadersForRequest } from "@/lib/security/headers";
 import { verifyPaymentAgainstQuote } from "@/lib/stellar/verify-payment-quote";
 import { getAuditEntryById } from "@/lib/storage/audit-store";
+import { readinessBlockResponse } from "@/lib/readiness/guard";
 import { stellarBuildPaymentRequestSchema } from "@/lib/validation/schemas";
 import { logValidationFailure, toPublicValidationDetails } from "@/lib/validation/errors";
 
@@ -24,6 +26,14 @@ export async function POST(request: NextRequest) {
   }
 
   try {
+    const rawPayload = (await request.json().catch(() => ({}))) as unknown;
+    if (isLoginAuthorizationPayload(rawPayload)) {
+      return NextResponse.json(
+        { error: "Login signatures cannot authorize a payment." },
+        { status: 400, headers: { ...rateLimitHeaders(rate), ...securityHeadersForRequest(request) } },
+      );
+    }
+
     const auth = requireAuth(request, { allowedRoles: ["signer"] });
 
     if (!auth.ok) {
@@ -39,13 +49,6 @@ export async function POST(request: NextRequest) {
     );
     if (notReady) {
       return notReady;
-    }
-    const rawPayload = (await request.json().catch(() => ({}))) as unknown;
-    if (isLoginAuthorizationPayload(rawPayload)) {
-      return NextResponse.json(
-        { error: "Login signatures cannot authorize a payment." },
-        { status: 400, headers: { ...rateLimitHeaders(rate), ...securityHeadersForRequest(request) } },
-      );
     }
 
     const parsedPayload = stellarBuildPaymentRequestSchema.safeParse(rawPayload);

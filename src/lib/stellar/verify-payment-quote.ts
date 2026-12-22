@@ -1,5 +1,23 @@
 import { createHash } from "node:crypto";
 
+import {
+  FeeBumpTransaction,
+  Memo,
+  MemoHash,
+  MemoID,
+  MemoReturn,
+  MemoText,
+  Transaction,
+  TransactionBuilder,
+} from "@stellar/stellar-sdk";
+
+import {
+  canonicalizeMemoValue,
+  isMemoType,
+  validateMemoValue,
+  type MemoType,
+} from "@/lib/stellar/memo";
+import { getStellarNetworkPassphrase } from "@/lib/stellar/network-config";
 import { validateRequestTimestamp } from "@/lib/stellar/request-timestamp-skew";
 import {
   parseXlmNumberToStroops,
@@ -19,14 +37,17 @@ export type PaymentQuoteField =
   | "amountXLM"
   | "asset"
   | "memo"
-  | "network";
+  | "network"
+  | "requestTimestampMs";
 
 export type PaymentBuildParams = {
   destination: string;
   amountXLM: string;
   asset: StellarAssetId;
   memo?: string;
+  memoType?: MemoType;
   network: StellarNetworkId;
+  requestTimestampMs?: number;
 };
 
 export type VerifyPaymentQuoteResult =
@@ -98,6 +119,10 @@ const DEFAULT_QUOTE_TTL_SECONDS = 300;
  * Reads FORTEXA_PAYMENT_QUOTE_TTL_SECONDS; falls back to 300 s when the
  * value is absent, non-numeric, or less than 1.
  */
+export function getQuoteTtlSeconds(): number {
+  return Math.max(1, Math.floor(getQuoteTtlMs() / 1000));
+}
+
 export function getQuoteTtlMs(): number {
   const parsed = Number(
     process.env.FORTEXA_PAYMENT_QUOTE_TTL_SECONDS ?? DEFAULT_QUOTE_TTL_SECONDS,
@@ -162,14 +187,22 @@ export function buildDecisionReceipt(input: {
   amountXLM: number | string;
   asset?: StellarAssetId;
   memo?: string;
+  memoType?: MemoType;
   network?: StellarNetworkId;
+  nowMs?: number;
 }): PaymentQuote {
+  const memoType = input.memoType ?? "text";
+  const memo = canonicalizeMemoValue(memoType, input.memo ?? "");
   const normalized = {
     destination: input.destination.trim().toUpperCase(),
     amountXLM: normalizeAmountXLM(input.amountXLM),
     asset: input.asset ?? "native",
-    memo: (input.memo ?? "").slice(0, 28),
+    memo,
     network: input.network ?? "testnet",
+    ...(input.nowMs !== undefined
+      ? { expiresAt: new Date(input.nowMs + getQuoteTtlMs()).toISOString() }
+      : {}),
+    ...(memoType === "text" ? {} : { memoType }),
   };
 
   return {
@@ -184,15 +217,21 @@ export function buildPaymentQuoteFromDecision(input: {
   destination: string;
   amountXLM: number;
   memo?: string;
+  memoType?: MemoType;
   actionId: string;
   network?: StellarNetworkId;
   nowMs?: number;
 }): PaymentQuote {
+  const memoType = input.memoType ?? "text";
+  const memo =
+    input.memo ?? (memoType === "text" ? `fortexa:${input.actionId}` : "");
   return buildDecisionReceipt({
     destination: input.destination,
     amountXLM: input.amountXLM,
-    memo: input.memo ?? `fortexa:${input.actionId}`,
+    memo,
+    memoType,
     network: input.network,
+    nowMs: input.nowMs ?? Date.now(),
   });
 }
 
@@ -200,6 +239,20 @@ export function getQuoteExpiresAt(auditEntry: AuditEntry): string {
   if (auditEntry.paymentQuote?.expiresAt) return auditEntry.paymentQuote.expiresAt;
   const legacyExpiryMs = Date.parse(auditEntry.timestamp) + getQuoteTtlMs();
   return Number.isFinite(legacyExpiryMs) ? new Date(legacyExpiryMs).toISOString() : "";
+}
+
+export function isPaymentDecisionCurrent(
+  auditEntry: AuditEntry | undefined,
+  decisionId: string,
+  expiresAt: string,
+  nowMs = Date.now(),
+): boolean {
+  if (!auditEntry || auditEntry.id !== decisionId || !EXECUTABLE_DECISIONS.has(auditEntry.decision)) {
+    return false;
+  }
+  const expectedExpiry = auditEntry.paymentQuote?.expiresAt ?? getQuoteExpiresAt(auditEntry);
+  const expiryMs = Date.parse(expiresAt);
+  return expectedExpiry === expiresAt && Number.isFinite(expiryMs) && nowMs < expiryMs;
 }
 
 export type ValidateDecisionReceiptResult =
@@ -216,6 +269,7 @@ function isDecisionReceiptShape(value: unknown): value is PaymentQuote {
     (typeof candidate.amountXLM === "string" || typeof candidate.amountXLM === "number") &&
     typeof candidate.asset === "string" &&
     typeof candidate.memo === "string" &&
+    (candidate.memoType === undefined || typeof candidate.memoType === "string") &&
     typeof candidate.network === "string"
   );
 }
@@ -233,12 +287,40 @@ export function validateDecisionReceipt(
   }
 
   try {
+    const memoType: MemoType | null =
+      receipt.memoType === undefined
+        ? "text"
+        : isMemoType(receipt.memoType)
+          ? receipt.memoType
+          : null;
+
+    if (memoType === null) {
+      return {
+        ok: false,
+        status: 400,
+        error: "Payment decision receipt has an invalid memo type.",
+        field: "memo",
+      };
+    }
+
+    const memo = canonicalizeMemoValue(memoType, receipt.memo);
+    const memoValidation = validateMemoValue(memoType, memo);
+    if (!memoValidation.ok) {
+      return {
+        ok: false,
+        status: 400,
+        error: memoValidation.message,
+        field: "memo",
+      };
+    }
+
     const normalized = {
       destination: receipt.destination.trim().toUpperCase(),
       amountXLM: normalizeAmountXLM(receipt.amountXLM),
       asset: receipt.asset,
-      memo: receipt.memo.slice(0, 28),
+      memo,
       network: receipt.network,
+      ...(memoType === "text" ? {} : { memoType }),
     };
 
     const expectedHash = createHash("sha256")
@@ -307,6 +389,16 @@ export function verifyPaymentAgainstQuote(
     }
   }
 
+  const gate = assertQuoteFreshAndPresent(auditEntry);
+  if (!gate.ok) {
+    return {
+      ok: false,
+      status: gate.status,
+      error: gate.error,
+    };
+  }
+  const { quote } = gate;
+
   const expiresAtMs = Date.parse(getQuoteExpiresAt(auditEntry));
   if (!Number.isFinite(expiresAtMs) || nowMs >= expiresAtMs) {
     return {
@@ -316,13 +408,26 @@ export function verifyPaymentAgainstQuote(
     };
   }
 
-  const { quote } = gate;
+  const quoteMemoType: MemoType = quote.memoType ?? "text";
+  const requestMemoType: MemoType = request.memoType ?? quoteMemoType;
+  const rawRequestMemo = request.memo ?? quote.memo;
+  const requestMemoValidation = validateMemoValue(requestMemoType, rawRequestMemo);
+  if (!requestMemoValidation.ok) {
+    return {
+      ok: false,
+      status: 403,
+      error: requestMemoValidation.message,
+      field: "memo",
+    };
+  }
+  const quoteMemo = canonicalizeMemoValue(quoteMemoType, quote.memo);
 
   const normalizedRequest = {
     destination: request.destination.trim().toUpperCase(),
     amountXLM: normalizeAmountXLM(request.amountXLM),
     asset: request.asset,
-    memo: (request.memo ?? quote.memo).slice(0, 28),
+    memo: requestMemoValidation.canonicalValue,
+    memoType: requestMemoType,
     network: request.network,
   };
 
@@ -353,7 +458,16 @@ export function verifyPaymentAgainstQuote(
     };
   }
 
-  if (normalizedRequest.memo !== quote.memo) {
+  if (normalizedRequest.memoType !== quoteMemoType) {
+    return {
+      ok: false,
+      status: 403,
+      error: "Memo type does not match the authorized payment quote.",
+      field: "memo",
+    };
+  }
+
+  if (normalizedRequest.memo !== quoteMemo) {
     return {
       ok: false,
       status: 403,
@@ -362,7 +476,7 @@ export function verifyPaymentAgainstQuote(
     };
   }
 
-  if (!quote.memo || quote.memo.length === 0) {
+  if (!quote.memo || quoteMemo.length === 0) {
     return {
       ok: false,
       status: 403,
@@ -402,23 +516,39 @@ export type VerifySignedPaymentQuoteResult =
     };
 
 /**
- * Reads the text of a transaction memo, or `null` when the memo is not a text
- * memo. A decoded memo carries its text as a UTF-8 `Buffer`, while one built
- * in-process still carries the original string, so both shapes are normalized.
+ * Reads a transaction memo as its memo type and canonical value. A decoded
+ * memo carries text/hash bytes as a `Buffer`, while one built in-process may
+ * carry the original shape, so both are normalized.
  */
-function readTextMemoValue(memo: Memo): string | null {
-  if (memo.type !== MemoText) {
-    return null;
+function readSignedMemo(memo: Memo): { type: MemoType; value: string } | null {
+  switch (memo.type) {
+    case MemoText: {
+      const value = memo.value;
+      if (typeof value === "string") {
+        return { type: "text", value };
+      }
+      return Buffer.isBuffer(value)
+        ? { type: "text", value: value.toString("utf8") }
+        : null;
+    }
+    case MemoID: {
+      const value = memo.value;
+      if (typeof value === "string" || typeof value === "number" || typeof value === "bigint") {
+        return { type: "id", value: String(value) };
+      }
+      return null;
+    }
+    case MemoHash:
+      return Buffer.isBuffer(memo.value)
+        ? { type: "hash", value: memo.value.toString("hex") }
+        : null;
+    case MemoReturn:
+      return Buffer.isBuffer(memo.value)
+        ? { type: "return", value: memo.value.toString("hex") }
+        : null;
+    default:
+      return null;
   }
-
-  const value = memo.value;
-  if (typeof value === "string") {
-    return value;
-  }
-  if (Buffer.isBuffer(value)) {
-    return value.toString("utf8");
-  }
-  return null;
 }
 
 /**
@@ -470,7 +600,11 @@ export function verifySignedPaymentAgainstQuote(
 
   const gate = assertQuoteFreshAndPresent(auditEntry);
   if (!gate.ok) {
-    return gate;
+    return {
+      ok: false,
+      status: gate.status,
+      error: gate.error,
+    };
   }
   const { quote } = gate;
 
@@ -556,8 +690,14 @@ export function verifySignedPaymentAgainstQuote(
     };
   }
 
-  const memoText = readTextMemoValue(transaction.memo);
-  if (memoText === null || memoText !== quote.memo) {
+  const signedMemo = readSignedMemo(transaction.memo);
+  const quoteMemoType: MemoType = quote.memoType ?? "text";
+  const quoteMemo = canonicalizeMemoValue(quoteMemoType, quote.memo);
+  if (
+    signedMemo === null ||
+    signedMemo.type !== quoteMemoType ||
+    canonicalizeMemoValue(signedMemo.type, signedMemo.value) !== quoteMemo
+  ) {
     return {
       ok: false,
       status: 403,

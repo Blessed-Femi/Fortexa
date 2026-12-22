@@ -4,6 +4,7 @@ import { defaultPolicyConfig, readAmountStroops, validateNoDuplicateRules } from
 import { runWithDatabase } from "@/lib/storage/db";
 import { getFortexaStoreDir, getFortexaStorePath } from "@/lib/storage/paths";
 import type { PolicyConfig } from "@/lib/types/domain";
+import { parseStoredPolicy } from "@/lib/policy/migrations";
 
 const storePath = getFortexaStorePath("policy.json");
 const historyPath = getFortexaStorePath("policy-history.json");
@@ -471,6 +472,15 @@ export async function getPolicyHistory(limit = 20) {
     updatedBy: entry.updatedBy,
     policy: normalizePolicy(entry.policy),
   }));
+}
+
+export async function getPolicyVersionByNumber(version: number): Promise<PolicyHistoryEntry> {
+  const history = await getPolicyHistory(10_000);
+  const entry = history.find((candidate) => candidate.version === version);
+  if (!entry) {
+    throw new Error(`Policy version v${version} not found in history.`);
+  }
+  return entry;
 }
 
 export async function rollbackPolicyVersion(version: number, updatedBy?: string) {

@@ -34,8 +34,9 @@ vi.mock("@/components/policy-import-export", () => ({
 }));
 
 // Session stub: operator role, no wallet, no session loading.
+const authMock = vi.hoisted(() => ({ isOperator: true }));
 vi.mock("@/lib/auth/use-auth-session", () => ({
-  useAuthSession: () => ({ loading: false, sessionLoading: false, isOperator: true }),
+  useAuthSession: () => ({ loading: false, sessionLoading: false, isOperator: authMock.isOperator }),
 }));
 
 // Mock React state so the component can be driven without a DOM.
@@ -72,7 +73,7 @@ vi.mock("react", async () => {
   };
 });
 
-import { PolicyEditor } from "./policy-editor";
+import { PolicyDiff, PolicyEditor } from "./policy-editor";
 import type { PolicyValidationGate } from "@/lib/policy/activation";
 import type { PolicyConfig } from "@/lib/types/domain";
 
@@ -94,6 +95,8 @@ type FetchInit = { method?: string; body?: string };
 function setupFetch(options: {
   validate?: MockResponse;
   policyPost?: MockResponse;
+  policy?: PolicyConfig;
+  history?: unknown[];
 }) {
   fetchMock.mockImplementation(async (url: string, init?: FetchInit) => {
     const method = init?.method ?? "GET";
@@ -120,12 +123,28 @@ function setupFetch(options: {
       return {
         ok: true,
         status: 200,
-        json: async () => ({ policy: POLICY, updatedAt: "2026-09-30T00:00:00.000Z", version: 1 }),
+        json: async () => ({
+          policy: options.policy ?? POLICY,
+          updatedAt: "2026-09-30T00:00:00.000Z",
+          version: 1,
+        }),
       };
     }
 
     if (url.startsWith("/api/policy/history")) {
-      return { ok: true, status: 200, json: async () => ({ entries: [] }) };
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ entries: options.history ?? [] }),
+      };
+    }
+
+    if (url === "/api/stellar/network-config") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ valid: true, fingerprint: "testnet" }),
+      };
     }
 
     throw new Error(`Unexpected fetch: ${method} ${url}`);
@@ -202,6 +221,10 @@ function policyPostCalls(): Array<{ url: string; init: FetchInit }> {
 // State slot indices for PolicyEditor's useState sequence (documented order).
 const STATUS_INDEX = 8;
 const VALIDATION_GATE_INDEX = 21;
+const MEMO_DESTINATIONS_INDEX = 23;
+const MEMO_BATCH_INPUT_INDEX = 24;
+const MEMO_INPUT_ERRORS_INDEX = 25;
+const MEMO_SELECTED_INDEX = 26;
 
 const getStatus = () => states[STATUS_INDEX] as string;
 const getGate = () => states[VALIDATION_GATE_INDEX] as PolicyValidationGate;
@@ -212,6 +235,7 @@ describe("PolicyEditor activation gate", () => {
     states.length = 0;
     setters.length = 0;
     mockEffectCb = null;
+    authMock.isOperator = true;
     fetchMock.mockReset();
   });
 
@@ -362,5 +386,197 @@ describe("PolicyEditor activation gate", () => {
     expect(treeText(statusRegion)).toContain(
       "Reloaded latest policy from server. Local edits discarded — please re-enter your changes.",
     );
+  });
+});
+
+const MEMO_DEST_A = `G${"A".repeat(55)}`;
+const MEMO_DEST_B = `G${"B".repeat(55)}`;
+
+function findByAriaLabel(node: unknown, label: string): Tree | undefined {
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const hit = findByAriaLabel(child, label);
+      if (hit) return hit;
+    }
+    return undefined;
+  }
+  if (node && typeof node === "object" && "props" in (node as Tree)) {
+    const tree = node as Tree;
+    if (tree.props?.["aria-label"] === label) return tree;
+    return findByAriaLabel(tree.props?.children, label);
+  }
+  return undefined;
+}
+
+describe("PolicyEditor memo-required destinations", () => {
+  beforeEach(() => {
+    hookIndex = 0;
+    states.length = 0;
+    setters.length = 0;
+    mockEffectCb = null;
+    authMock.isOperator = true;
+    fetchMock.mockReset();
+  });
+
+  it("batch adds canonicalized destinations, rejects invalid accounts and flags duplicates inline", async () => {
+    setupFetch({ policy: { ...POLICY, memoRequiredDestinations: [MEMO_DEST_A] } });
+
+    renderEditor();
+    mockEffectCb!();
+    await flush();
+
+    expect(states[MEMO_DESTINATIONS_INDEX]).toEqual([MEMO_DEST_A]);
+    expect(states[MEMO_SELECTED_INDEX]).toBe(MEMO_DEST_A);
+
+    states[MEMO_BATCH_INPUT_INDEX] = [
+      MEMO_DEST_B.toLowerCase(),
+      MEMO_DEST_A,
+      "NOT_A_KEY",
+      MEMO_DEST_B,
+    ].join("\n");
+    click(findByTestId(renderEditor(), "memo-add-button"));
+
+    expect(states[MEMO_DESTINATIONS_INDEX]).toEqual([MEMO_DEST_A, MEMO_DEST_B]);
+    const errors = states[MEMO_INPUT_ERRORS_INDEX] as Array<{ reason: string; normalized: string; entry: string }>;
+    expect(errors).toHaveLength(3);
+    expect(errors.filter((issue) => issue.reason === "duplicate")).toHaveLength(2);
+    expect(errors.filter((issue) => issue.reason === "invalid_account")).toHaveLength(1);
+    expect(errors.find((issue) => issue.reason === "invalid_account")?.entry).toBe("NOT_A_KEY");
+    expect(states[MEMO_BATCH_INPUT_INDEX]).toBe("");
+
+    const tree = renderEditor();
+    expect(treeText(findByTestId(tree, "memo-destination-errors"))).toContain("Duplicate");
+    expect(treeText(findByTestId(tree, "memo-destination-errors"))).toContain("NOT_A_KEY");
+    expect(treeText(findByTestId(tree, "memo-rule-example"))).toContain("MEMO_REQUIRED_MISSING");
+    expect(treeText(findByTestId(tree, "memo-rule-example"))).toContain(MEMO_DEST_A);
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes("build-payment"))).toBe(false);
+  });
+
+  it("removes a destination individually and keeps the rest", async () => {
+    setupFetch({
+      policy: { ...POLICY, memoRequiredDestinations: [MEMO_DEST_A, MEMO_DEST_B] },
+    });
+
+    renderEditor();
+    mockEffectCb!();
+    await flush();
+
+    click(findByTestId(renderEditor(), "memo-destination-remove-0"));
+    expect(states[MEMO_DESTINATIONS_INDEX]).toEqual([MEMO_DEST_B]);
+    expect(states[MEMO_SELECTED_INDEX]).toBe(MEMO_DEST_B);
+
+    const tree = renderEditor();
+    expect(treeText(findByTestId(tree, "memo-destination-list"))).toContain(MEMO_DEST_B);
+    expect(treeText(findByTestId(tree, "memo-destination-list"))).not.toContain(MEMO_DEST_A);
+  });
+
+  it("keeps the draft list through validation and save, then reloads it", async () => {
+    const savedPolicy: PolicyConfig = {
+      ...POLICY,
+      memoRequiredDestinations: [MEMO_DEST_A, MEMO_DEST_B],
+    };
+    setupFetch({
+      policy: { ...POLICY, memoRequiredDestinations: [MEMO_DEST_A] },
+      validate: { ok: true, status: 200, body: { valid: true, data: savedPolicy } },
+      policyPost: {
+        ok: true,
+        status: 200,
+        body: { policy: savedPolicy, updatedAt: "2026-09-30T02:00:00.000Z", version: 2 },
+      },
+    });
+
+    renderEditor();
+    mockEffectCb!();
+    await flush();
+
+    states[MEMO_BATCH_INPUT_INDEX] = MEMO_DEST_B.toLowerCase();
+    click(findByTestId(renderEditor(), "memo-add-button"));
+    expect(states[MEMO_DESTINATIONS_INDEX]).toEqual([MEMO_DEST_A, MEMO_DEST_B]);
+
+    click(findByTestId(renderEditor(), "validate-draft-button"));
+    await flush();
+    const validateCall = fetchMock.mock.calls.find(([url]) => url === "/api/policy/validate");
+    const validateBody = JSON.parse((validateCall![1] as FetchInit).body!) as {
+      policy: PolicyConfig;
+    };
+    expect(validateBody.policy.memoRequiredDestinations).toEqual([MEMO_DEST_A, MEMO_DEST_B]);
+    expect(states[MEMO_DESTINATIONS_INDEX]).toEqual([MEMO_DEST_A, MEMO_DEST_B]);
+
+    click(findByTestId(renderEditor(), "activate-policy-button"));
+    await flush();
+
+    const postBody = JSON.parse(policyPostCalls()[0]!.init.body!) as PolicyConfig;
+    expect(postBody.memoRequiredDestinations).toEqual([MEMO_DEST_A, MEMO_DEST_B]);
+    expect(states[MEMO_DESTINATIONS_INDEX]).toEqual([MEMO_DEST_A, MEMO_DEST_B]);
+    expect(states[MEMO_SELECTED_INDEX]).toBe(MEMO_DEST_A);
+    const tree = renderEditor();
+    expect(treeText(findByTestId(tree, "memo-destination-list"))).toContain(MEMO_DEST_B);
+  });
+
+  it("shows additions and removals when only the memo list changed in version comparison", async () => {
+    const policyV1: PolicyConfig = {
+      ...POLICY,
+      memoRequiredDestinations: [MEMO_DEST_A],
+    };
+    const policyV2: PolicyConfig = {
+      ...POLICY,
+      memoRequiredDestinations: [MEMO_DEST_B],
+    };
+    setupFetch({
+      policy: policyV1,
+      history: [
+        { version: 2, updatedAt: "2026-09-30T02:00:00.000Z", policy: policyV2 },
+        { version: 1, updatedAt: "2026-09-30T01:00:00.000Z", policy: policyV1 },
+      ],
+    });
+
+    renderEditor();
+    mockEffectCb!();
+    await flush();
+
+    click(findByAriaLabel(renderEditor(), "Select version 1 as diff baseline (A)"));
+    click(findByAriaLabel(renderEditor(), "Select version 2 as diff comparison (B)"));
+    expect(states[10]).toBe(1);
+    expect(states[11]).toBe(2);
+    expect(states[7]).toHaveLength(2);
+
+    function renderedText(node: unknown): string {
+      if (node === null || node === undefined || typeof node === "boolean") return "";
+      if (typeof node === "string" || typeof node === "number") return String(node);
+      if (Array.isArray(node)) return node.map(renderedText).join("");
+      if (node && typeof node === "object" && "props" in node) {
+        const element = node as { type?: unknown; props?: Record<string, unknown> };
+        if (typeof element.type === "function") {
+          return renderedText((element.type as (props: Record<string, unknown>) => unknown)(element.props ?? {}));
+        }
+        return renderedText(element.props?.children);
+      }
+      return "";
+    }
+
+    const diffTree = PolicyDiff({
+      entryA: { version: 1, updatedAt: "2026-09-30T01:00:00.000Z", policy: policyV1 },
+      entryB: { version: 2, updatedAt: "2026-09-30T02:00:00.000Z", policy: policyV2 },
+    }) as unknown as Tree;
+    const rendered = renderedText(diffTree);
+    expect(rendered).toContain("Memo-required destinations");
+    expect(rendered).toContain(`− ${MEMO_DEST_A}`);
+    expect(rendered).toContain(`+ ${MEMO_DEST_B}`);
+    expect(rendered).not.toContain(`+ ${MEMO_DEST_A}`);
+  });
+
+  it("keeps memo destination controls read-only in viewer mode", async () => {
+    authMock.isOperator = false;
+    setupFetch({ policy: { ...POLICY, memoRequiredDestinations: [MEMO_DEST_A] } });
+
+    renderEditor();
+    mockEffectCb!();
+    await flush();
+
+    const tree = renderEditor();
+    expect(findByTestId(tree, "memo-destination-input")?.props?.disabled).toBe(true);
+    expect(findByTestId(tree, "memo-add-button")?.props?.disabled).toBe(true);
+    expect(findByTestId(tree, "memo-destination-remove-0")?.props?.disabled).toBe(true);
+    expect(treeText(findByTestId(tree, "memo-rule-example"))).toContain("MEMO_REQUIRED_MISSING");
   });
 });

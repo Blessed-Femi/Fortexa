@@ -20,6 +20,14 @@ const storeMocks = vi.hoisted(() => ({
   failComplete: false,
 }));
 
+const auditMocks = vi.hoisted(() => ({
+  entries: new Map<string, unknown>(),
+}));
+
+const walletMocks = vi.hoisted(() => ({
+  getUserWallet: vi.fn(),
+}));
+
 vi.mock("@/lib/storage/submit-idempotency-store", async (importOriginal) => {
   const actual =
     await importOriginal<typeof import("@/lib/storage/submit-idempotency-store")>();
@@ -36,6 +44,23 @@ vi.mock("@/lib/storage/submit-idempotency-store", async (importOriginal) => {
       return actual.completeIdempotentSubmit(...args);
     },
   };
+});
+
+vi.mock("@/lib/storage/audit-store", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/storage/audit-store")>();
+  return {
+    ...actual,
+    getAuditEntryById: async (_userId: string, id: string) =>
+      auditMocks.entries.get(id) as Awaited<
+        ReturnType<typeof actual.getAuditEntryById>
+      >,
+  };
+});
+
+vi.mock("@/lib/storage/user-wallet-store", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("@/lib/storage/user-wallet-store")>();
+  return { ...actual, getUserWallet: walletMocks.getUserWallet };
 });
 
 vi.mock("@stellar/stellar-sdk", async () => {
@@ -71,18 +96,32 @@ import { NextRequest } from "next/server";
 
 import { POST as submitSignedPost } from "@/app/api/stellar/submit-signed/route";
 import { buildDecisionReceipt } from "@/lib/stellar/verify-payment-quote";
+import {
+  createBuildAuthorization,
+  getTransactionHash,
+} from "@/lib/stellar/payment-build-authorization";
+import { decodeSignedXdrSourceAccount } from "@/lib/stellar/client";
 import { IDEMPOTENCY_KEY_ERROR } from "@/lib/validation/schemas";
 import { AUTH_COOKIE_KEY, createSessionToken } from "@/lib/auth/session";
 import { resetRateLimitStore } from "@/lib/security/rate-limit";
+import type { AuditEntry } from "@/lib/types/domain";
 import {
   getIdempotencyRecord,
   resetSubmitIdempotencyState,
 } from "@/lib/storage/submit-idempotency-store";
+import { getUserWallet } from "@/lib/storage/user-wallet-store";
+import { getAuditEntryById } from "@/lib/storage/audit-store";
 
 const OPERATOR_USER_ID = "idem-operator-id";
 const mockTxHash = "b".repeat(64);
+const OTHER_TX_HASH = "c".repeat(64);
+const OPERATOR_WALLET_KEYPAIR = Keypair.random();
 const decisionId = "00000000-0000-4000-8000-000000000001";
-const quoteExpiresAt = new Date(Date.now() + 300_000).toISOString();
+const authorizationCache = new Map<string, {
+  decisionId: string;
+  quoteExpiresAt: string;
+  buildAuthorization: string;
+}>();
 
 function horizonAccepted(hash = mockTxHash) {
   return {
@@ -109,6 +148,58 @@ function submitRequest(
   body: unknown,
   extraHeaders: Record<string, string> = {},
 ) {
+  const requestBody =
+    body && typeof body === "object"
+      ? (body as Record<string, unknown>)
+      : {};
+  const signedXdr =
+    typeof requestBody.signedXdr === "string" ? requestBody.signedXdr : "";
+  let authorization = authorizationCache.get(signedXdr);
+  if (!authorization) {
+    const decoded = decodeSignedXdrSourceAccount(signedXdr);
+    if (!decoded.ok || !decoded.payment) {
+      throw new Error("Cannot authorize an invalid test payment XDR.");
+    }
+    const quote =
+      requestBody.decisionReceipt &&
+      typeof requestBody.decisionReceipt === "object"
+        ? (requestBody.decisionReceipt as ReturnType<typeof buildDecisionReceipt>)
+        : buildDecisionReceipt({
+            destination: decoded.payment.destination,
+            amountXLM: decoded.payment.amountXLM,
+            asset: "native",
+            memo: decoded.payment.memo ?? "",
+            memoType: decoded.payment.memoType,
+            network: "testnet",
+            nowMs: Date.now(),
+          });
+    const quoteWithExpiry = quote.expiresAt
+      ? quote
+      : {
+          ...quote,
+          expiresAt: new Date(Date.now() + 300_000).toISOString(),
+        };
+    const id = `00000000-0000-4000-8000-${String(authorizationCache.size + 1).padStart(12, "0")}`;
+    const entry = {
+      id,
+      timestamp: new Date().toISOString(),
+      decision: "APPROVE",
+      paymentQuote: quoteWithExpiry,
+    } as AuditEntry;
+    auditMocks.entries.set(id, entry);
+    authorization = {
+      decisionId: id,
+      quoteExpiresAt: quoteWithExpiry.expiresAt!,
+      buildAuthorization: createBuildAuthorization({
+        userId: OPERATOR_USER_ID,
+        decisionId: id,
+        quoteExpiresAt: quoteWithExpiry.expiresAt!,
+        transactionHash: getTransactionHash(signedXdr, Networks.TESTNET),
+      }),
+    };
+    authorizationCache.set(signedXdr, authorization);
+  }
+
   return new NextRequest("http://localhost/api/stellar/submit-signed", {
     method: "POST",
     headers: {
@@ -116,12 +207,18 @@ function submitRequest(
       cookie: operatorCookie(),
       ...extraHeaders,
     },
-    body: JSON.stringify(authorizedBody),
+    body: JSON.stringify({
+      signedXdr,
+      ...authorization,
+      ...(typeof requestBody.idempotencyKey === "string"
+        ? { idempotencyKey: requestBody.idempotencyKey }
+        : {}),
+    }),
   });
 }
 
 function buildSignedXdr(amount: string, destination?: string) {
-  const source = Keypair.random();
+  const source = OPERATOR_WALLET_KEYPAIR;
   const destinationKey = Keypair.random();
   const account = new Account(source.publicKey(), "1");
   const tx = new TransactionBuilder(account, {
@@ -143,30 +240,47 @@ function buildSignedXdr(amount: string, destination?: string) {
 }
 
 function makeDecisionReceiptForXdr(signedXdr: string, amount: string) {
-  const decoded = TransactionBuilder.fromXDR(signedXdr, Networks.TESTNET);
-  const paymentOp = decoded.operations[0] as (typeof decoded.operations)[0] & {
-    destination?: string;
-    amount?: string;
-  };
+  const decoded = decodeSignedXdrSourceAccount(signedXdr);
+  if (!decoded.ok || !decoded.payment) {
+    throw new Error("Cannot create a receipt for an invalid test payment XDR.");
+  }
   return buildDecisionReceipt({
-    destination: paymentOp.destination ?? OPERATOR_WALLET_KEYPAIR.publicKey(),
+    destination: decoded.payment.destination,
     amountXLM: amount,
     asset: "native",
-    memo:
-      decoded.memo?.type === "text"
-        ? String(decoded.memo.value ?? "fortexa:idem")
-        : "fortexa:idem",
+    memo: decoded.payment.memo ?? "fortexa:idem",
+    memoType: decoded.payment.memoType,
     network: "testnet",
+    nowMs: Date.now(),
   });
 }
 
+function slowSuccess(delayMs: number, hash = mockTxHash) {
+  return new Promise((resolve) => {
+    setTimeout(() => resolve(horizonAccepted(hash)), delayMs);
+  });
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  return { promise, resolve, reject };
+}
+
 beforeEach(async () => {
-  vi.mocked(getAuditEntryById).mockResolvedValue({
-    id: decisionId,
-    timestamp: new Date().toISOString(),
-    decision: "APPROVE",
-    paymentQuote: { expiresAt: quoteExpiresAt },
-  } as Awaited<ReturnType<typeof getAuditEntryById>>);
+  authorizationCache.clear();
+  auditMocks.entries.clear();
+  vi.mocked(getUserWallet).mockResolvedValue({
+    userId: OPERATOR_USER_ID,
+    publicKey: OPERATOR_WALLET_KEYPAIR.publicKey(),
+    source: "external",
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  });
   horizonMocks.submitTransaction.mockReset();
   horizonMocks.submitTransaction.mockResolvedValue({
     hash: mockTxHash,
@@ -181,6 +295,7 @@ beforeEach(async () => {
   horizonMocks.verifyQuote.mockReturnValue({ ok: true, quote: {} });
 
   await resetSubmitIdempotencyState(OPERATOR_USER_ID);
+  resetRateLimitStore();
 });
 
 afterAll(async () => {
@@ -477,17 +592,14 @@ describe("submit-signed idempotency - rejected retries", () => {
 
     try {
       const store = await import("@/lib/storage/submit-idempotency-store");
-      const requestHash = store.hashCanonicalPaymentBody(key, {
-        signedXdr,
-        idempotencyKey: key,
-      });
+      const request = submitRequest({ signedXdr, idempotencyKey: key });
+      const requestBody = await request.clone().json();
+      const requestHash = store.hashCanonicalPaymentBody(key, requestBody);
       await store.beginIdempotentSubmit(OPERATOR_USER_ID, key, requestHash, {
         inFlightWaitMs: 0,
       });
 
-      const response = await submitSignedPost(
-        submitRequest({ signedXdr, idempotencyKey: key })
-      );
+      const response = await submitSignedPost(request);
 
       expect(response.status).toBe(409);
       expect(response.headers.get("Retry-After")).toBe("1");

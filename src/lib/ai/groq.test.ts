@@ -8,16 +8,23 @@ import { generateAgentActionWithGroq } from "@/lib/ai/groq";
 import { PLAN_ERRORS, PlanError } from "@/lib/ai/plan-errors";
 
 const VALID_ACTION = {
-  id: "act-001",
-  name: "Research data fetch",
-  kind: "api_payment",
-  target: "research-pro:fetch-report",
-  domain: "api.safe-research.ai",
-  amountXLM: 20,
-  tool: "research-pro",
-  outputPreview: "Fetching latest market report.",
-  metadata: {},
+  id: "plan-001",
+  action: {
+    id: "act-001",
+    name: "Research data fetch",
+    kind: "api_payment",
+    target: "research-pro:fetch-report",
+    domain: "api.safe-research.ai",
+    amountXLM: 20,
+    tool: "research-pro",
+    outputPreview: "Fetching latest market report.",
+    metadata: {},
+  },
 };
+
+function planWithAction(overrides: Partial<typeof VALID_ACTION.action>) {
+  return { ...VALID_ACTION, action: { ...VALID_ACTION.action, ...overrides } };
+}
 
 function mockGroqResponse(content: string, status = 200) {
   const body =
@@ -169,7 +176,7 @@ describe("generateAgentActionWithGroq — failure catalog", () => {
 
     it("throws when amountXLM is negative", async () => {
       mockGroqResponse(
-        JSON.stringify({ ...VALID_ACTION, amountXLM: -10 })
+        JSON.stringify(planWithAction({ amountXLM: -10 }))
       );
 
       await expect(generateAgentActionWithGroq(VALID_INPUT)).rejects.toSatisfy(
@@ -180,7 +187,7 @@ describe("generateAgentActionWithGroq — failure catalog", () => {
 
     it("throws when kind is not a valid enum value", async () => {
       mockGroqResponse(
-        JSON.stringify({ ...VALID_ACTION, kind: "delete_account" })
+        JSON.stringify(planWithAction({ kind: "delete_account" as "api_payment" }))
       );
 
       await expect(generateAgentActionWithGroq(VALID_INPUT)).rejects.toSatisfy(
@@ -191,7 +198,7 @@ describe("generateAgentActionWithGroq — failure catalog", () => {
 
     it("throws when amountXLM exceeds the maximum allowed value", async () => {
       mockGroqResponse(
-        JSON.stringify({ ...VALID_ACTION, amountXLM: 999999 })
+        JSON.stringify(planWithAction({ amountXLM: 999999 }))
       );
 
       await expect(generateAgentActionWithGroq(VALID_INPUT)).rejects.toSatisfy(
@@ -204,7 +211,7 @@ describe("generateAgentActionWithGroq — failure catalog", () => {
   describe("PLAN_UNSAFE_TOOL", () => {
     it("throws when model returns a plan using a blocked tool", async () => {
       mockGroqResponse(
-        JSON.stringify({ ...VALID_ACTION, tool: "shadow-shell" })
+        JSON.stringify(planWithAction({ tool: "shadow-shell" }))
       );
 
       await expect(generateAgentActionWithGroq(VALID_INPUT)).rejects.toSatisfy(
@@ -215,7 +222,7 @@ describe("generateAgentActionWithGroq — failure catalog", () => {
 
     it("throws when model returns a plan using another blocked tool", async () => {
       mockGroqResponse(
-        JSON.stringify({ ...VALID_ACTION, tool: "autonomous-payout-bypass" })
+        JSON.stringify(planWithAction({ tool: "autonomous-payout-bypass" }))
       );
 
       await expect(generateAgentActionWithGroq(VALID_INPUT)).rejects.toSatisfy(
@@ -228,7 +235,7 @@ describe("generateAgentActionWithGroq — failure catalog", () => {
   describe("PLAN_UNSAFE_DOMAIN", () => {
     it("throws when model returns a plan targeting a blocked domain", async () => {
       mockGroqResponse(
-        JSON.stringify({ ...VALID_ACTION, tool: undefined, domain: "wallet-drainer.evil" })
+        JSON.stringify(planWithAction({ tool: undefined, domain: "wallet-drainer.evil" }))
       );
 
       await expect(generateAgentActionWithGroq(VALID_INPUT)).rejects.toSatisfy(
@@ -239,7 +246,7 @@ describe("generateAgentActionWithGroq — failure catalog", () => {
 
     it("throws when model targets a known phishing domain in the blocklist", async () => {
       mockGroqResponse(
-        JSON.stringify({ ...VALID_ACTION, tool: undefined, domain: "prompt-pwn.io" })
+        JSON.stringify(planWithAction({ tool: undefined, domain: "prompt-pwn.io" }))
       );
 
       await expect(generateAgentActionWithGroq(VALID_INPUT)).rejects.toSatisfy(
@@ -256,12 +263,12 @@ describe("generateAgentActionWithGroq — happy path", () => {
 
     const action = await generateAgentActionWithGroq(VALID_INPUT);
 
-    expect(action.id).toBe("act-001");
-    expect(action.name).toBe("Research data fetch");
-    expect(action.kind).toBe("api_payment");
-    expect(action.domain).toBe("api.safe-research.ai");
-    expect(action.amountXLM).toBe(20);
-    expect(action.tool).toBe("research-pro");
+    expect(action.action.id).toBe("act-001");
+    expect(action.action.name).toBe("Research data fetch");
+    expect(action.action.kind).toBe("api_payment");
+    expect(action.action.domain).toBe("api.safe-research.ai");
+    expect(action.action.amountXLM).toBe(20);
+    expect(action.action.tool).toBe("research-pro");
   });
 
   it("accepts model output wrapped in a fenced JSON block", async () => {
@@ -269,7 +276,7 @@ describe("generateAgentActionWithGroq — happy path", () => {
     mockGroqResponse(fenced);
 
     const action = await generateAgentActionWithGroq(VALID_INPUT);
-    expect(action.kind).toBe("api_payment");
+    expect(action.action.kind).toBe("api_payment");
   });
 
   it("assigns a UUID when model omits the id field", async () => {

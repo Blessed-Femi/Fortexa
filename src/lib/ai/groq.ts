@@ -1,6 +1,8 @@
 import { defaultPolicyConfig } from "@/lib/policy/engine";
 import { agentPlanSchema, type AgentPlanInput, type AgentPlanRequestInput } from "@/lib/validation/schemas";
 import { PLAN_ERRORS, PlanError } from "@/lib/ai/plan-errors";
+import { randomUUID } from "node:crypto";
+import { normalizeDomain } from "@/lib/policy/domain";
 
 const GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions";
 const DEFAULT_MODEL = process.env.GROQ_MODEL ?? "llama-3.3-70b-versatile";
@@ -76,13 +78,36 @@ export function parseAgentPlanFromContent(content: PlanCompletionContent): Agent
     throw new PlanError(PLAN_ERRORS.SCHEMA_MISMATCH);
   }
 
+  if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+    const candidate = parsed as Record<string, unknown>;
+    if (typeof candidate.id !== "string" || candidate.id.trim().length === 0) {
+      candidate.id = randomUUID();
+    }
+  }
+
   const result = agentPlanSchema.safeParse(parsed);
 
   if (!result.success) {
     throw new PlanError(PLAN_ERRORS.SCHEMA_MISMATCH);
   }
 
-  return result.data;
+  const plan = result.data;
+  if (
+    plan.action.tool &&
+    defaultPolicyConfig.blockedTools.includes(plan.action.tool)
+  ) {
+    throw new PlanError(PLAN_ERRORS.UNSAFE_TOOL);
+  }
+
+  const domain = normalizeDomain(plan.action.domain);
+  if (
+    domain &&
+    defaultPolicyConfig.blockedDomains.includes(domain)
+  ) {
+    throw new PlanError(PLAN_ERRORS.UNSAFE_DOMAIN);
+  }
+
+  return plan;
 }
 
 export async function generateAgentPlanPayloadWithGroq(

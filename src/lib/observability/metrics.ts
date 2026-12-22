@@ -65,6 +65,7 @@ export const ALLOWED_RESULTS: ReadonlySet<StellarSubmitResult> = new Set<Stellar
   "idempotency_replay",
   "idempotency_conflict",
   "source_wallet_mismatch",
+  "signer_wallet_mismatch",
 ]);
 
 /**
@@ -117,6 +118,13 @@ export const ALLOWED_METRIC_NAMES: ReadonlySet<string> = new Set<string>([
   "fortexa_request_duration_ms_p95",
   "fortexa_decision_outcomes_total",
   "fortexa_stellar_submit_results_total",
+  "fortexa_decisions_allowed_total",
+  "fortexa_decisions_denied_total",
+  "fortexa_rate_limit_rejections_total",
+  "fortexa_stellar_submit_failures_total",
+  "fortexa_decisions_allowed_total",
+  "fortexa_decisions_denied_total",
+  "fortexa_rate_limit_rejections_total",
 ]);
 
 /**
@@ -375,6 +383,34 @@ export function toPrometheusText() {
     );
   }
 
+  push(renderHelpLine("fortexa_request_errors_total", "Total API errors by route/method"));
+  push(renderTypeLine("fortexa_request_errors_total", "counter"));
+  for (const route of snapshot.routes) {
+    push(
+      renderMetricLine("fortexa_request_errors_total", { route: route.route, method: route.method }, route.errorCount)
+    );
+  }
+
+  push(renderHelpLine("fortexa_request_duration_ms_p95", "P95 request duration in milliseconds"));
+  push(renderTypeLine("fortexa_request_duration_ms_p95", "gauge"));
+  for (const route of snapshot.routes) {
+    push(
+      renderMetricLine("fortexa_request_duration_ms_p95", { route: route.route, method: route.method }, route.p95DurationMs)
+    );
+  }
+
+  push(renderHelpLine("fortexa_decision_outcomes_total", "Total decisions by outcome"));
+  push(renderTypeLine("fortexa_decision_outcomes_total", "counter"));
+  for (const outcome of ALLOWED_OUTCOMES) {
+    push(
+      renderMetricLine(
+        "fortexa_decision_outcomes_total",
+        { outcome },
+        decisionOutcomeCounts.get(outcome) ?? 0,
+      ),
+    );
+  }
+
   // Rolled-up enforcement counters. These are always emitted (zero-initialised) so
   // alerting rules and Grafana panels stay valid on a freshly started process, and
   // so the scrape reports exactly the numbers the ops dashboard renders.
@@ -389,6 +425,10 @@ export function toPrometheusText() {
   lines.push("# HELP fortexa_rate_limit_rejections_total Total requests rejected by the rate limiter");
   lines.push("# TYPE fortexa_rate_limit_rejections_total counter");
   lines.push(`fortexa_rate_limit_rejections_total ${snapshot.counters.rateLimit}`);
+
+  lines.push("# HELP fortexa_stellar_submit_failures_total Total failed Stellar submissions");
+  lines.push("# TYPE fortexa_stellar_submit_failures_total counter");
+  lines.push(`fortexa_stellar_submit_failures_total ${snapshot.counters.submitFailures}`);
 
   push(renderHelpLine("fortexa_stellar_submit_results_total", "Total Stellar submission attempts by result"));
   push(renderTypeLine("fortexa_stellar_submit_results_total", "counter"));

@@ -14,6 +14,7 @@ import {
 
 import { DecisionBadge } from "@/components/decision-badge";
 import { DecisionResultView, type EngineDecisionResult } from "@/components/decision-result-view";
+import { MemoEditor } from "@/components/memo-editor";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -22,6 +23,15 @@ import { Stepper } from "@/components/ui/stepper";
 import { signFreighterXdr, type FreighterSignErrorCode } from "@/lib/auth/freighter";
 import { useAuthSession } from "@/lib/auth/use-auth-session";
 import { demoScenarios } from "@/lib/scenarios/seed";
+import {
+  isMemoType,
+  MEMO_INVALID_HASH_CODE,
+  MEMO_INVALID_ID_CODE,
+  MEMO_TOO_LONG_CODE,
+  MEMO_TYPE_LABELS,
+  validateMemoValue,
+  type MemoType,
+} from "@/lib/stellar/memo";
 import type { AgentAction } from "@/lib/types/domain";
 import { cn } from "@/lib/utils/cn";
 import { truncateMiddle } from "@/lib/utils/format";
@@ -51,6 +61,7 @@ type DecisionApiResponse = {
       amountXLM: string;
       asset: string;
       memo: string;
+      memoType?: MemoType;
       network: string;
     };
   };
@@ -80,6 +91,21 @@ type BuildPaymentResponse = {
 type AgentPlanResponse = { ok?: boolean; error?: string; action?: AgentAction };
 
 type ToastItem = { id: string; kind: "success" | "error"; text: string };
+
+function memoErrorMessage(codeOrMessage: string): string {
+  switch (codeOrMessage) {
+    case MEMO_TOO_LONG_CODE:
+      return "Memo is too long for its type.";
+    case MEMO_INVALID_ID_CODE:
+      return "Memo id must be an unsigned 64-bit integer.";
+    case MEMO_INVALID_HASH_CODE:
+      return "Memo hash must be 64 hexadecimal characters.";
+    default:
+      return codeOrMessage.length > 0 && !codeOrMessage.includes("_")
+        ? codeOrMessage
+        : "Memo is invalid for the selected type.";
+  }
+}
 
 const WIZARD_STEPS = [
   { id: 1, label: "Intent" },
@@ -127,6 +153,13 @@ export function DecisionConsole() {
     operationCodes?: string[];
     } | null>(null);
 
+  const [memoType, setMemoType] = useState<MemoType>("text");
+  const [memoContent, setMemoContent] = useState(() =>
+    `fortexa:${demoScenarios[0]?.action.id ?? "payment"}`.slice(0, 28),
+  );
+  const [memoError, setMemoError] = useState<string | null>(null);
+  const memoInputRef = useRef<HTMLInputElement | null>(null);
+
   const selectedScenario = useMemo(
     () => demoScenarios.find((s) => s.id === selectedScenarioId),
     [selectedScenarioId]
@@ -141,6 +174,39 @@ export function DecisionConsole() {
   const sendAmount =
     Number.isFinite(parsedExecuteAmount) && parsedExecuteAmount > 0 ? parsedExecuteAmount : evaluatedAmount;
   const destinationPreview = destination.trim().toUpperCase();
+
+  function resolveMemoInput(): { type: MemoType; raw: string } {
+    const type: MemoType = isMemoType(memoType) ? memoType : "text";
+    return { type, raw: memoContent };
+  }
+
+  function focusMemoInput() {
+    memoInputRef.current?.focus();
+  }
+
+  function updateMemo(nextType: MemoType, nextValue: string) {
+    const hadReview = Boolean(decisionData || authorizedAuditEntryId || unsignedXdr);
+    setMemoType(nextType);
+    setMemoContent(nextValue);
+    setMemoError(null);
+    if (hadReview) {
+      setDecisionData(null);
+      setAuthorizedAuditEntryId(null);
+      resetPreparedXdr();
+      setMessage("Memo changed. Re-run evaluation to review the updated memo.");
+      if (step > 2) {
+        setStep(2);
+      }
+    }
+  }
+
+  const resolvedMemo = resolveMemoInput();
+  const resolvedMemoValidation = validateMemoValue(resolvedMemo.type, resolvedMemo.raw);
+  const reviewedQuote = decisionData?.auditEntry.paymentQuote;
+  const reviewedMemoType: MemoType = reviewedQuote?.memoType ?? resolvedMemo.type;
+  const reviewedMemoValue =
+    reviewedQuote?.memo ??
+    (resolvedMemoValidation.ok ? resolvedMemoValidation.canonicalValue : resolvedMemo.raw);
 
   useEffect(() => {
     if (step === 4 && evaluatedAmount != null && !executeAmount) {
@@ -184,6 +250,20 @@ export function DecisionConsole() {
       return;
     }
 
+    const memoInput = resolveMemoInput();
+    const memoValidation = validateMemoValue(memoInput.type, memoInput.raw);
+    if (!memoValidation.ok) {
+      setMemoError(memoValidation.message);
+      focusMemoInput();
+      setMessage(memoValidation.message);
+      return;
+    }
+    setMemoError(null);
+    const memoFields = {
+      memo: memoValidation.canonicalValue,
+      memoType: memoInput.type,
+    };
+
     // Guard synchronously because a second click can precede the disabled render.
     evaluationInFlight.current = true;
     setLoading(true);
@@ -198,9 +278,7 @@ export function DecisionConsole() {
               ? {
                   paymentQuoteInput: {
                     destination: destinationPreview,
-                    memo: (actionOverride ?? activeAction)
-                      ? `fortexa:${(actionOverride ?? activeAction)!.id}`.slice(0, 28)
-                      : undefined,
+                    ...memoFields,
                     network: "testnet" as const,
                   },
                 }
@@ -214,7 +292,7 @@ export function DecisionConsole() {
                 ? {
                     paymentQuoteInput: {
                       destination: destinationPreview,
-                      memo: `fortexa:${generatedAction.id}`.slice(0, 28),
+                      ...memoFields,
                       network: "testnet" as const,
                     },
                   }
@@ -227,7 +305,7 @@ export function DecisionConsole() {
                 ? {
                     paymentQuoteInput: {
                       destination: destinationPreview,
-                      memo: `fortexa:${activeAction.id}`.slice(0, 28),
+                      ...memoFields,
                       network: "testnet" as const,
                     },
                   }
@@ -240,9 +318,21 @@ export function DecisionConsole() {
         body: JSON.stringify(requestBody),
       });
 
-      const payload = (await response.json()) as DecisionApiResponse | { error: string };
+      const payload = (await response.json()) as
+        | DecisionApiResponse
+        | {
+            error: string;
+            details?: { fieldErrors?: Record<string, string[] | undefined> };
+          };
       if (!response.ok || "error" in payload) {
         const err = "error" in payload ? payload.error : "Decision evaluation failed.";
+        const serverMemoError =
+          "details" in payload ? payload.details?.fieldErrors?.memo?.[0] : undefined;
+        if (serverMemoError) {
+          const memoMessage = memoErrorMessage(serverMemoError);
+          setMemoError(memoMessage);
+          focusMemoInput();
+        }
         setMessage(err);
         pushToast("error", err);
         return;
@@ -289,6 +379,7 @@ export function DecisionConsole() {
       }
 
       setGeneratedAction(payload.action);
+      updateMemo("text", `fortexa:${payload.action.id}`.slice(0, 28));
       pushToast("success", "Action generated.");
     } catch (error) {
       const err = error instanceof Error ? error.message : "AI planning failed.";
@@ -321,6 +412,18 @@ export function DecisionConsole() {
       return;
     }
 
+    const memoInput = resolveMemoInput();
+    const quoteMemoType: MemoType = reviewedQuote?.memoType ?? memoInput.type;
+    const quoteMemoRaw = reviewedQuote?.memo ?? memoInput.raw;
+    const memoValidation = validateMemoValue(quoteMemoType, quoteMemoRaw);
+    if (!memoValidation.ok) {
+      setMemoError(memoValidation.message);
+      focusMemoInput();
+      setMessage(memoValidation.message);
+      return;
+    }
+    setMemoError(null);
+
     setPreparingXdr(true);
     setMessage(null);
     resetPreparedXdr();
@@ -347,7 +450,8 @@ export function DecisionConsole() {
           destination: normalizedDestination,
           amountXLM: amount.toFixed(7),
           asset: "native",
-          memo: `fortexa:${activeAction.id}`.slice(0, 28),
+          memo: memoValidation.canonicalValue,
+          memoType: quoteMemoType,
           network: "testnet",
         }),
       });
@@ -356,6 +460,12 @@ export function DecisionConsole() {
       if (!buildResponse.ok || buildPayload.error || !buildPayload.xdr ||
           buildPayload.decisionId !== authorizedAuditEntryId ||
           !buildPayload.quoteExpiresAt || !buildPayload.buildAuthorization) {
+        const serverMemoError = buildPayload.details?.fieldErrors?.memo?.[0];
+        if (serverMemoError) {
+          const memoMessage = memoErrorMessage(serverMemoError);
+          setMemoError(memoMessage);
+          focusMemoInput();
+        }
         setMessage(buildPayload.error ?? "Failed to build XDR.");
         return;
       }
@@ -534,7 +644,10 @@ export function DecisionConsole() {
                   <button
                     key={scenario.id}
                     type="button"
-                    onClick={() => setSelectedScenarioId(scenario.id)}
+                    onClick={() => {
+                      setSelectedScenarioId(scenario.id);
+                      updateMemo("text", `fortexa:${scenario.action.id}`.slice(0, 28));
+                    }}
                     className={cn(
                       "w-full rounded-xl border p-4 text-left transition",
                       selectedScenarioId === scenario.id
@@ -606,6 +719,19 @@ export function DecisionConsole() {
               </div>
             ) : null}
 
+            <div className="rounded-xl border border-[hsl(var(--border))] p-4">
+              <MemoEditor
+                id="evaluate-memo"
+                type={resolvedMemo.type}
+                value={memoContent}
+                onTypeChange={(nextType) => updateMemo(nextType, memoContent)}
+                onValueChange={(nextValue) => updateMemo(resolvedMemo.type, nextValue)}
+                disabled={writeDisabled}
+                error={memoError}
+                inputRef={memoInputRef}
+              />
+            </div>
+
             <Button onClick={() => runDecision(false)} disabled={writeDisabled} className="w-full gap-2">
               {loading ? <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" /> : <Play aria-hidden="true" className="h-4 w-4" />}
               Run evaluation
@@ -636,6 +762,17 @@ export function DecisionConsole() {
             {decisionData ? (
               <>
                 <DecisionResultView result={decisionData.result} />
+                <div className="rounded-xl bg-[hsl(var(--muted)/0.35)] p-4 text-sm">
+                  <p>
+                    <span className="text-[hsl(var(--muted-foreground))]">Memo: </span>
+                    <span className="font-mono text-xs break-all">
+                      {reviewedMemoValue || "—"}
+                    </span>
+                  </p>
+                  <p className="text-xs text-[hsl(var(--muted-foreground))]">
+                    Type: {MEMO_TYPE_LABELS[reviewedMemoType]}
+                  </p>
+                </div>
                 <Button onClick={() => runDecision(true)} disabled={writeDisabled || !canHumanApprove} className="w-full">
                   Approve & continue
                 </Button>
@@ -681,6 +818,12 @@ export function DecisionConsole() {
                     <span className="font-sans text-[hsl(var(--muted-foreground))]">To: </span>
                     {destinationPreview || "Enter destination below"}
                   </p>
+                  <p className="font-mono text-xs break-all">
+                    <span className="font-sans text-[hsl(var(--muted-foreground))]">
+                      Memo ({MEMO_TYPE_LABELS[reviewedMemoType]}):{" "}
+                    </span>
+                    {reviewedMemoValue || "—"}
+                  </p>
                   {sourcePublicKey ? (
                     <p className="font-mono text-xs break-all">
                       <span className="font-sans text-[hsl(var(--muted-foreground))]">From: </span>
@@ -697,6 +840,19 @@ export function DecisionConsole() {
                 <p className="text-sm text-[hsl(var(--muted-foreground))]">Cleared for wallet signing</p>
               </div>
             ) : null}
+
+            <div className="rounded-xl border border-[hsl(var(--border))] p-4">
+              <MemoEditor
+                id="execute-memo"
+                type={resolvedMemo.type}
+                value={memoContent}
+                onTypeChange={(nextType) => updateMemo(nextType, memoContent)}
+                onValueChange={(nextValue) => updateMemo(resolvedMemo.type, nextValue)}
+                disabled={writeDisabled}
+                error={memoError}
+                inputRef={memoInputRef}
+              />
+            </div>
 
             <div className="grid gap-4 sm:grid-cols-2">
               <div className="space-y-2">

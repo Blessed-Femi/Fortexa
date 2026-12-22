@@ -8,7 +8,14 @@ import { readinessBlockResponse } from "@/lib/readiness/guard";
 import { consumeRateLimit, rateLimitHeaders } from "@/lib/security/rate-limit";
 import { securityHeadersForRequest } from "@/lib/security/headers";
 import { buildUnsignedPaymentTransaction } from "@/lib/stellar/client";
-import { verifyPaymentAgainstQuote } from "@/lib/stellar/verify-payment-quote";
+import {
+  getQuoteExpiresAt,
+  verifyPaymentAgainstQuote,
+} from "@/lib/stellar/verify-payment-quote";
+import {
+  createBuildAuthorization,
+  getTransactionHash,
+} from "@/lib/stellar/payment-build-authorization";
 import { paymentExceedsPerTxCap } from "@/lib/policy/engine";
 import { getAuditEntryById } from "@/lib/storage/audit-store";
 import { getPolicyConfig } from "@/lib/storage/policy-store";
@@ -39,8 +46,16 @@ export async function POST(request: NextRequest) {
 
   if (!gate.ok) {
     return NextResponse.json(
-      { error: "Rate limit exceeded for payment build endpoint." },
-      { status: 429, headers: { ...rateLimitHeaders(rate), ...securityHeadersForRequest(request) } },
+      {
+        error: gate.code === "BLOCKLISTED"
+          ? "Destination is on the configured threat-intel blocklist. Payment execution is denied."
+          : "Rate limit exceeded for payment build endpoint.",
+        code: gate.code,
+      },
+      {
+        status: gate.status,
+        headers: { ...(gate.rate ? rateLimitHeaders(gate.rate) : {}), ...securityHeadersForRequest(request) },
+      },
     );
   }
 
@@ -105,7 +120,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json(
         {
           error: "Invalid payment build request.",
-          details: parsedPayload.error.flatten(),
+          details: toPublicValidationDetails(parsedPayload.error),
         },
         { status: 400, headers: { ...rateLimitHeaders(rate), ...securityHeadersForRequest(request) } },
       );
@@ -131,7 +146,9 @@ export async function POST(request: NextRequest) {
       amountXLM: payload.amountXLM,
       asset: payload.asset,
       memo: payload.memo,
+      memoType: payload.memoType,
       network: payload.network,
+      requestTimestampMs: payload.requestTimestampMs,
     });
 
     if (!verification.ok) {
@@ -160,6 +177,7 @@ export async function POST(request: NextRequest) {
         destination: payload.destination,
         amountXLM: payload.amountXLM,
         memo: verification.quote.memo,
+        memoType: verification.quote.memoType,
       },
       sourcePublicKey,
     );
@@ -181,6 +199,9 @@ export async function POST(request: NextRequest) {
         sourcePublicKey,
         xdr: unsigned.xdr,
         networkPassphrase: unsigned.networkPassphrase,
+        decisionId: auditEntry!.id,
+        quoteExpiresAt,
+        buildAuthorization,
         decisionReceipt: verification.quote,
         paymentQuote: verification.quote,
       },

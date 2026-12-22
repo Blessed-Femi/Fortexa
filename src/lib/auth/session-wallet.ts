@@ -5,7 +5,7 @@ import { getUserWallet } from "@/lib/storage/user-wallet-store";
 /**
  * Resolve the bound Stellar public key from a session user id via the wallet store.
  */
-export async function getWalletFromSession(session: { userId?: string }) {
+export async function getWalletFromSession(session: { userId?: string; email?: string }) {
   if (!session.userId) {
     return null;
   }

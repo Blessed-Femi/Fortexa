@@ -1,7 +1,7 @@
 import { promises as fs } from "node:fs";
 import { randomUUID } from "node:crypto";
 
-import { GENESIS_HASH, computeEntryHash } from "@/lib/audit/hash-chain";
+import { GENESIS_HASH, computeEntryHash, verifyHashChain } from "@/lib/audit/hash-chain";
 import type { AuditPagination } from "@/lib/audit/pagination";
 import { runWithDatabase, runWithDatabaseStrict } from "@/lib/storage/db";
 import { getFortexaStoreDir, getFortexaStorePath, resolveContainedStorePath } from "@/lib/storage/paths";
@@ -107,7 +107,7 @@ export function verifyAndRedactExport(
     return {
       ok: false,
       code: "CHAIN_INVALID",
-      error: verification.error ?? "Audit hash chain failed verification.",
+      error: verification.reason,
     };
   }
 
@@ -140,7 +140,6 @@ function applyFilter(
   });
 }
 
-const storePath = getFortexaStorePath(AUDIT_STORE_FILE_NAME);
 let fallbackMutationQueue = Promise.resolve();
 
 function withFallbackMutationLock<T>(operation: () => Promise<T>): Promise<T> {
@@ -183,6 +182,7 @@ async function readStore(): Promise<AuditStoreFile> {
 }
 
 async function writeStore(store: AuditStoreFile) {
+  const storePath = await openAuditFileStore();
   const tempPath = `${storePath}.${randomUUID()}.tmp`;
   try {
     await fs.writeFile(tempPath, JSON.stringify(store, null, 2), "utf8");

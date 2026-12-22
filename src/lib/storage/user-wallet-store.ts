@@ -156,6 +156,53 @@ export async function getUserWallet(userId: string): Promise<UserWallet | { expi
   return userWallet;
 }
 
+export async function findUserWalletByPublicKey(publicKey: string): Promise<UserWallet | null> {
+  const normalized = publicKey.trim().toUpperCase();
+  const db = await runWithDatabase("findUserWalletByPublicKey", async (pool) => {
+    const result = await pool.query<{
+      user_id: string;
+      public_key: string;
+      provider: string | null;
+      created_at: string;
+      updated_at: string;
+      expires_at: string | null;
+    }>(
+      `SELECT user_id, public_key, provider, created_at, updated_at, expires_at
+       FROM fortexa_wallets
+       WHERE UPPER(public_key) = $1 AND (expires_at IS NULL OR expires_at > NOW())
+       LIMIT 1`,
+      [normalized],
+    );
+    const row = result.rows[0];
+    return row
+      ? {
+          userId: row.user_id,
+          publicKey: row.public_key,
+          source: "external" as const,
+          provider: row.provider ?? undefined,
+          createdAt: new Date(row.created_at).toISOString(),
+          updatedAt: new Date(row.updated_at).toISOString(),
+          expiresAt: row.expires_at ? new Date(row.expires_at).toISOString() : undefined,
+        }
+      : null;
+  });
+  if (db.available) return db.value;
+
+  const store = await readStore();
+  const wallet = Object.values(store.wallets).find((candidate) => {
+    if (!candidate || typeof candidate !== "object" || !("publicKey" in candidate)) return false;
+    const entry = candidate as UserWallet;
+    return entry.publicKey.trim().toUpperCase() === normalized &&
+      (!entry.expiresAt || Date.parse(entry.expiresAt) >= Date.now());
+  });
+  return wallet ? wallet as UserWallet : null;
+}
+
+export async function isUserWalletRevoked(userId: string): Promise<boolean> {
+  const wallet = await getUserWallet(userId);
+  return wallet === null || "expired" in wallet;
+}
+
 export async function upsertUserWallet(
   userId: string,
   payload: {
@@ -243,7 +290,9 @@ export async function upsertUserWallet(
     const store = await readStore();
     const now = new Date().toISOString();
     const current = store.wallets[userId] as UserWallet | undefined;
-    const currentIsActive = Boolean(current) && (!current.expiresAt || new Date(current.expiresAt).getTime() >= Date.now());
+    const currentIsActive = Boolean(
+      current && (!current.expiresAt || new Date(current.expiresAt).getTime() >= Date.now()),
+    );
     const owner = Object.values(store.wallets).find((wallet) => {
       if (!wallet || typeof wallet !== "object" || !("publicKey" in wallet)) return false;
       const candidate = wallet as UserWallet;
@@ -254,7 +303,7 @@ export async function upsertUserWallet(
       throw new WalletAlreadyBoundError();
     }
 
-    const createdAt = currentIsActive ? current.createdAt : now;
+    const createdAt = currentIsActive && current ? current.createdAt : now;
     const expiresAt = payload.expiresAt ?? new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
     const next: UserWallet = {
       userId,

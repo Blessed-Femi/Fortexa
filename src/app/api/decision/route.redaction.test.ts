@@ -19,6 +19,8 @@ vi.mock("@/lib/decision/engine", async (importOriginal) => {
 const { evaluateDecision } = await import("@/lib/decision/engine");
 const { AUTH_COOKIE_KEY, createSessionToken } = await import("@/lib/auth/session");
 const metrics = await import("@/lib/observability/metrics");
+const { upsertUserWallet } = await import("@/lib/storage/user-wallet-store");
+const { Keypair } = await import("@stellar/stellar-sdk");
 
 function operatorCookie() {
   process.env.FORTEXA_AUTH_SECRET = "integration-test-secret";
@@ -47,11 +49,16 @@ const SIGNED_XDR_BLOB =
   "AAAAAgAAAABb9mDlFqQbGUnkl4S5jgY6b0jI9kUhF1cVzYfVJB1XgAAAGQAAAAAAAAAAQAAAAEAAAAAAAAAAAAAAABjX2WdAAAAAAAAAAEAAAAAAAAAAAAAAABjX2WdAAAAAQAAAA";
 
 describe("/api/decision observability redaction", () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     consoleErrorSpy.mockClear();
     consoleWarnSpy.mockClear();
     vi.mocked(evaluateDecision).mockClear();
     metrics.resetMetrics();
+    await upsertUserWallet("redaction-decision-operator-id", {
+      publicKey: Keypair.random().publicKey(),
+      source: "external",
+      provider: "freighter",
+    });
   });
 
   it("redacts destination, memo, XDR, and API keys from validation-failure logs", async () => {

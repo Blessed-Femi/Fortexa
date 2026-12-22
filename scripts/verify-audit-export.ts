@@ -8,6 +8,7 @@ import type { AuditEntry } from "../src/lib/types/domain";
 export interface ExtractedExport {
   entries: AuditEntry[] | null;
   entriesByUser: Record<string, AuditEntry[]> | null;
+  chainBoundary?: import("../src/lib/audit/hash-chain").ChainBoundaries;
 }
 
 export function extractExportPayload(data: unknown): ExtractedExport {
@@ -40,7 +41,15 @@ export function extractExportPayload(data: unknown): ExtractedExport {
     if (!Array.isArray(entries)) {
       throw new Error("scope=mine export is missing entries array");
     }
-    return { entries: entries as AuditEntry[], entriesByUser: null };
+    const chainBoundary =
+      obj.chainBoundary && typeof obj.chainBoundary === "object"
+        ? obj.chainBoundary as import("../src/lib/audit/hash-chain").ChainBoundaries
+        : undefined;
+    return {
+      entries: entries as AuditEntry[],
+      entriesByUser: null,
+      ...(chainBoundary ? { chainBoundary } : {}),
+    };
   }
 
   throw new Error(
@@ -89,7 +98,7 @@ function main(filePath: string): never {
   }
 
   if (extracted.entries) {
-    const result = verifyHashChain(extracted.entries);
+    const result = verifyHashChain(extracted.entries, extracted.chainBoundary);
     if (result.valid) {
       console.log(`✓ Audit export valid — ${result.checkedCount} entries checked, ${result.legacyCount} legacy`);
       process.exit(0);

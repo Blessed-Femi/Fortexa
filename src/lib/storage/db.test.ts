@@ -17,7 +17,6 @@ const { queryMock, endMock, releaseMock, poolCtorMock } = vi.hoisted(() => {
     endMock: end,
     releaseMock: release,
     poolCtorMock: ctor,
-    releaseMock: release,
   };
 });
 
@@ -29,6 +28,7 @@ import {
   __resetDatabaseForTests,
   DatabaseMigrationError,
   getDatabaseMigrationStatus,
+  getMigrationDiagnostics,
   runWithDatabase,
 } from "@/lib/storage/db";
 
@@ -100,6 +100,75 @@ describe("db storage helper", () => {
     expect(action).not.toHaveBeenCalled();
   });
 
+  it("reports migration diagnostics without running migrations", async () => {
+    process.env.DATABASE_URL = "postgres://fortexa:test@localhost:5432/fortexa";
+    queryMock.mockResolvedValue({
+      rows: [
+        { id: "001_initial_storage" },
+        { id: "002_audit_hash_chain" },
+        { id: "003_submit_idempotency" },
+        { id: "004_wallet_expiration" },
+        { id: "999_unknown_revision" },
+      ],
+    });
+
+    const diagnostics = await getMigrationDiagnostics();
+
+    expect(diagnostics).toMatchObject({
+      configured: true,
+      ready: false,
+      readFailed: false,
+      applied: [
+        "001_initial_storage",
+        "002_audit_hash_chain",
+        "003_submit_idempotency",
+        "004_wallet_expiration",
+      ],
+      pending: ["005_audit_chain_sequence"],
+      unexpected: ["999_unknown_revision"],
+      unreadable: [],
+    });
+    expect(queryMock).toHaveBeenCalledTimes(1);
+    const [sql] = queryMock.mock.calls[0];
+    expect(sql).toContain("SELECT id FROM fortexa_schema_migrations");
+    expect(
+      queryMock.mock.calls.some(
+        ([callSql]) =>
+          typeof callSql === "string" &&
+          (callSql.includes("CREATE TABLE") || callSql.includes("INSERT INTO"))
+      )
+    ).toBe(false);
+  });
+
+  it("reports unreadable migration tables without leaking the failure", async () => {
+    process.env.DATABASE_URL = "postgres://fortexa:test@localhost:5432/fortexa";
+    queryMock.mockRejectedValue(new Error("relation does not exist at /secret/path"));
+
+    const diagnostics = await getMigrationDiagnostics();
+
+    expect(diagnostics).toMatchObject({
+      configured: true,
+      ready: false,
+      readFailed: true,
+      applied: [],
+      pending: [],
+      unexpected: [],
+      unreadable: [],
+    });
+    expect(JSON.stringify(diagnostics)).not.toContain("secret");
+  });
+
+  it("reports file-storage mode as configured=false and ready", async () => {
+    const diagnostics = await getMigrationDiagnostics();
+
+    expect(diagnostics).toMatchObject({
+      configured: false,
+      ready: true,
+      readFailed: false,
+    });
+    expect(poolCtorMock).not.toHaveBeenCalled();
+  });
+
   it("reports not ready until every code migration is applied", async () => {
     process.env.DATABASE_URL = "postgres://fortexa:test@localhost:5432/fortexa";
     queryMock.mockResolvedValue({ rows: [] });
@@ -107,6 +176,6 @@ describe("db storage helper", () => {
     const status = await getDatabaseMigrationStatus();
 
     expect(status).toMatchObject({ configured: true, ready: false, appliedId: null });
-    expect(status.expectedId).toBe("004_wallet_expiration");
+    expect(status.expectedId).toBe("005_audit_chain_sequence");
   });
 });

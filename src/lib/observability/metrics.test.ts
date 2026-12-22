@@ -446,7 +446,7 @@ describe("observability metrics", () => {
             return line.split(" ")[2];
           }
           if (line.startsWith("fortexa_")) {
-            return line.split("{")[0];
+            return line.match(/^([a-zA-Z0-9_:]+)/)?.[1] ?? null;
           }
           return null;
         })

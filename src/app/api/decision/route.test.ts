@@ -138,7 +138,7 @@ describe("/api/decision route", () => {
     const response = await POST(request);
     expect(response.status).toBe(401);
     expect(await response.json()).toMatchObject({
-      error: "No active wallet mapping found for this user.",
+      error: "No active wallet mapping found for this user or wallet mapping is revoked.",
     });
   });
 
@@ -156,7 +156,7 @@ describe("/api/decision route", () => {
     const response = await POST(request);
     expect(response.status).toBe(401);
     expect(await response.json()).toMatchObject({
-      error: "No active wallet mapping found for this user.",
+      error: "No active wallet mapping found for this user or wallet mapping is revoked.",
     });
   });
 

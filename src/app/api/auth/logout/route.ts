@@ -8,7 +8,7 @@ import { securityHeadersForRequest } from "@/lib/security/headers";
 export async function POST(request: NextRequest) {
   // Clearing the cookie only affects this browser. Revoking the session id
   // server-side kills every token generation of this login, including copies.
-  const session = getSessionFromRequest(request);
+  const session = getSessionFromRequest(request, { allowStaleGeneration: true });
   if (session) {
     await revokeSession(session);
   }

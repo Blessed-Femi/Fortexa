@@ -1,3 +1,5 @@
+import type { MemoType } from "@/lib/stellar/memo";
+
 export type DecisionType = "APPROVE" | "WARN" | "REQUIRE_APPROVAL" | "BLOCK";
 
 export interface AgentAction {
@@ -104,6 +106,8 @@ export interface DecisionResult {
   analyzerStatus?: AnalyzerStatus;
   /** Reason code of the security check (analyzer or blocklist) that denied the action. */
   reasonCode?: string;
+  /** First triggered policy/reason code, or null when no rule fired. */
+  primaryRuleId?: string | null;
 }
 
 export interface Scenario {
@@ -126,6 +130,9 @@ export interface PaymentQuote {
   amountStroops?: string;
   asset: StellarAssetId;
   memo: string;
+  /** Memo type authorized by the quote. Omitted means text (legacy quotes). */
+  memoType?: MemoType;
+  expiresAt?: string;
   network: StellarNetworkId;
   receiptHash?: string;
 }
@@ -159,4 +166,5 @@ export interface StellarPaymentRequest {
   destination: string;
   amountXLM: string;
   memo?: string;
+  memoType?: MemoType;
 }

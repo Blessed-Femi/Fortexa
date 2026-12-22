@@ -471,26 +471,14 @@ export async function getIdempotencyRecord(
 
 export async function getAllIdempotencyRecords(): Promise<SubmitIdempotencyRecord[]> {
   const db = await runWithDatabase("getAllIdempotencyRecords", async (pool) => {
-    const result = await pool.query<{
-      user_id: string;
-      idempotency_key: string;
-      xdr_hash: string;
-      result: unknown;
-      created_at: string;
-    }>(
+    const result = await pool.query<IdempotencyDbRow>(
       `
-        SELECT user_id, idempotency_key, xdr_hash, result, created_at
+        SELECT ${RECORD_COLUMNS}
         FROM fortexa_submit_idempotency
       `
     );
 
-    return result.rows.map((row) => ({
-      userId: row.user_id,
-      idempotencyKey: row.idempotency_key,
-      xdrHash: row.xdr_hash,
-      result: row.result,
-      createdAt: new Date(row.created_at).toISOString(),
-    }));
+    return result.rows.map(recordFromRow);
   });
 
   if (db.available) {
@@ -499,6 +487,15 @@ export async function getAllIdempotencyRecords(): Promise<SubmitIdempotencyRecor
 
   const store = await readStore();
   return Object.values(store.records);
+}
+
+export async function beginIdempotentSubmit(
+  userId: string,
+  idempotencyKey: string,
+  requestHash: string,
+  options: BeginIdempotentSubmitOptions = {},
+): Promise<SubmitIdempotencyResolution> {
+  return putIdempotencyRecord(userId, idempotencyKey, requestHash, options);
 }
 
 export async function putIdempotencyRecord(

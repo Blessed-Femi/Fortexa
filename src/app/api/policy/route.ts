@@ -111,6 +111,16 @@ export async function POST(request: NextRequest) {
       });
     }
 
+    if (hasSensitiveField(bodyResult.data)) {
+      return jsonWithRequestContext(request, {
+        route: "/api/policy",
+        startedAtMs,
+        status: 400,
+        body: { error: "Policy payload contains a sensitive field." },
+        headers: rateLimitHeaders(rate),
+      });
+    }
+
     if (typeof bodyResult.data === "object" && bodyResult.data !== null &&
         "format" in bodyResult.data) {
       const imported = parsePolicyImport(bodyResult.data);
@@ -151,11 +161,15 @@ export async function POST(request: NextRequest) {
       const updated = await updatePolicyConfig(imported.document.policy, auth.session.userId, {
         expectedVersion: imported.document.version,
       });
+      const responseBody = updated ?? {
+        policy: imported.document.policy,
+        version: imported.document.version,
+      };
       return jsonWithRequestContext(request, {
         route: "/api/policy",
         startedAtMs,
-        status: 400,
-        body: { error: "Policy payload contains a sensitive field." },
+        status: 200,
+        body: responseBody,
         headers: rateLimitHeaders(rate),
       });
     }

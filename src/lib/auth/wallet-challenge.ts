@@ -52,6 +52,7 @@ export class InvalidWalletPublicKeyError extends Error {
 const challenges = new Map<string, StoredChallenge>();
 const challengeVerificationLocks = new Map<string, Promise<void>>();
 const consumedLoginSignatures = new Set<string>();
+const consumedChallengeIds = new Set<string>();
 
 async function withChallengeVerificationLock<T>(
   challengeId: string,
@@ -301,6 +302,9 @@ export async function verifyWalletChallenge(
 ): Promise<ChallengeVerificationResult> {
   return withChallengeVerificationLock(input.challengeId, async () => {
     const nowMs = resolveClock(clockInput)();
+    if (consumedChallengeIds.has(input.challengeId)) {
+      return { ok: false, code: "replayed" };
+    }
     const normalizedKey = normalizeWalletPublicKey(input.publicKey);
     const challenge = await takeChallenge(input.challengeId);
 
@@ -331,6 +335,7 @@ export async function verifyWalletChallenge(
     }
 
     consumedLoginSignatures.add(input.signature);
+    consumedChallengeIds.add(input.challengeId);
 
     return {
       ok: true,
@@ -349,6 +354,7 @@ export async function verifyWalletChallenge(
 export async function resetWalletChallengeStore() {
   challenges.clear();
   consumedLoginSignatures.clear();
+  consumedChallengeIds.clear();
   await clearSharedChallenges();
 }
 

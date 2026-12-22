@@ -1,6 +1,7 @@
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type { Pool } from "pg";
 
 vi.hoisted(() => {
   const tempRoot = process.env.TMPDIR ?? process.env.TEMP ?? "/tmp";
@@ -9,7 +10,15 @@ vi.hoisted(() => {
 });
 
 const { runWithDatabaseMock } = vi.hoisted(() => ({
-  runWithDatabaseMock: vi.fn(async () => ({ available: false as const })),
+  runWithDatabaseMock: vi.fn<
+    (
+      operationName: string,
+      action: (pool: Pool) => Promise<unknown>,
+    ) => Promise<
+      | { available: false }
+      | { available: true; value: unknown }
+    >
+  >(async () => ({ available: false })),
 }));
 
 vi.mock("@/lib/storage/db", () => ({

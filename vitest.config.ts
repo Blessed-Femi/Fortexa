@@ -9,6 +9,7 @@ export default defineConfig({
       "scripts/**/*.test.ts",
       "src/components/policy-editor.test.tsx",
       "src/components/decision-console.test.tsx",
+      "src/components/memo-editor.test.tsx",
     ],
     setupFiles: ["./vitest.setup.ts"],
   },

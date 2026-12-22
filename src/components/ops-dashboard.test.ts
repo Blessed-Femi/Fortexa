@@ -119,6 +119,9 @@ describe("OpsDashboard metrics collection time", () => {
   const getError = () => states[5] as string | null;
   const getLoading = () => states[6] as boolean;
   const getTxLoading = () => states[7] as boolean;
+  const getMigrationDiagnostics = () => states[9] as { configured: boolean; ready: boolean; pending: string[]; applied: string[] } | null;
+  const getMigrationLoading = () => states[10] as boolean;
+  const getMigrationError = () => states[11] as string | null;
 
   function setupSuccessfulFetch() {
     fetchMock.mockImplementation((url: string) => {
@@ -144,6 +147,25 @@ describe("OpsDashboard metrics collection time", () => {
               timestamp: "2026-06-29T23:56:21Z",
               totals: { totalCount: 10, errorCount: 0, errorRate: 0 },
               routes: [],
+            }),
+        });
+      }
+      if (url.includes("/api/ops/migrations")) {
+        return Promise.resolve({
+          ok: true,
+          json: () =>
+            Promise.resolve({
+              configured: true,
+              ready: false,
+              readFailed: false,
+              applied: ["001_initial_storage"],
+              pending: ["005_audit_chain_sequence"],
+              unexpected: [],
+              unreadable: [],
+              truncated: false,
+              expectedCount: 5,
+              recordedCount: 1,
+              checkedAt: "2026-06-29T23:56:21Z",
             }),
         });
       }
@@ -257,6 +279,129 @@ describe("OpsDashboard metrics collection time", () => {
     // Timestamp should remain unchanged
     expect(getMetrics()?.timestamp).toBe("2026-06-29T23:56:21Z");
     expect(getError()).toBe("Failed to fetch ops telemetry.");
+  });
+
+  it("should load read-only migration diagnostics", async () => {
+    setupSuccessfulFetch();
+
+    hookIndex = 0;
+    OpsDashboard({});
+    mockEffectCb!();
+    await flushPromises();
+
+    expect(getMigrationDiagnostics()).toMatchObject({
+      configured: true,
+      ready: false,
+      pending: ["005_audit_chain_sequence"],
+    });
+    expect(getMigrationLoading()).toBe(false);
+    expect(getMigrationError()).toBeNull();
+  });
+
+  it("should keep the last migration diagnostics and show a safe error when refresh fails", async () => {
+    setupSuccessfulFetch();
+
+    hookIndex = 0;
+    OpsDashboard({});
+    mockEffectCb!();
+    await flushPromises();
+    const initial = getMigrationDiagnostics();
+    expect(initial).not.toBeNull();
+
+    fetchMock.mockImplementation((url: string) => {
+      if (url.includes("/api/ops/migrations")) {
+        return Promise.reject(new Error("connection refused postgres://user:secret@host"));
+      }
+      return Promise.resolve({
+        ok: true,
+        json: () =>
+          Promise.resolve({
+            ok: true,
+            timestamp: "2026-06-29T23:56:21Z",
+            blocklist: { configured: true, lastRefreshAt: null, domainCount: 0, lastError: null },
+            totals: { totalCount: 10, errorCount: 0, errorRate: 0 },
+            routes: [],
+          }),
+      });
+    });
+
+    mockIntervals[0].fn();
+    await flushPromises();
+
+    expect(getMigrationDiagnostics()).toEqual(initial);
+    expect(getMigrationError()).toBe("Migration diagnostics are unavailable right now.");
+    expect(JSON.stringify(getMigrationError())).not.toContain("secret");
+  });
+
+  it("should ignore a stale migration refresh that resolves after a newer one", async () => {
+    let resolveFirst: ((value: unknown) => void) | null = null;
+    let migrationCall = 0;
+
+    fetchMock.mockImplementation((url: string) => {
+      if (url.includes("/api/ops/migrations")) {
+        migrationCall++;
+        if (migrationCall === 1) {
+          return new Promise((resolve) => {
+            resolveFirst = resolve;
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          json: () =>
+            Promise.resolve({
+              configured: true,
+              ready: true,
+              readFailed: false,
+              applied: ["001_initial_storage", "005_audit_chain_sequence"],
+              pending: ["newer"],
+              unexpected: [],
+              unreadable: [],
+              truncated: false,
+              expectedCount: 6,
+              recordedCount: 2,
+            }),
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        json: () =>
+          Promise.resolve({
+            ok: true,
+            timestamp: "2026-06-29T23:56:21Z",
+            blocklist: { configured: true, lastRefreshAt: null, domainCount: 0, lastError: null },
+            totals: { totalCount: 0, errorCount: 0, errorRate: 0 },
+            routes: [],
+          }),
+      });
+    });
+
+    hookIndex = 0;
+    OpsDashboard({});
+    mockEffectCb!();
+
+    mockIntervals[0].fn();
+    await flushPromises();
+    expect(getMigrationDiagnostics()?.pending).toEqual(["newer"]);
+
+    resolveFirst!({
+      ok: true,
+      json: () =>
+        Promise.resolve({
+          configured: true,
+          ready: false,
+          readFailed: false,
+          applied: [],
+          pending: ["stale"],
+          unexpected: [],
+          unreadable: [],
+          truncated: false,
+          expectedCount: 6,
+          recordedCount: 0,
+        }),
+    });
+    await flushPromises();
+
+    expect(getMigrationDiagnostics()?.pending).toEqual(["newer"]);
   });
 
   it("should keep existing dashboard behavior unchanged", async () => {

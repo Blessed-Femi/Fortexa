@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "allowedDomains": ["api.safe-research.ai"],
+  "blockedDomains": [],
+  "allowedTools": ["research-pro"],
+  "blockedTools": [],
+  "perTxCapXLM": "invalid",
+  "dailyCapXLM": 300,
+  "maxToolCallsPerDay": 8,
+  "riskThreshold": 78
+}

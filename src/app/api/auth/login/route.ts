@@ -20,6 +20,7 @@ const loginSchema = z.object({
 });
 
 const LOCKED_ERROR = "Account login is temporarily locked due to failed attempts.";
+const consumedSignatures = new Set<string>();
 
 function challengeErrorMessage(code: "missing" | "expired" | "replayed" | "wallet_mismatch" | "invalid_signature") {
   switch (code) {
@@ -72,8 +73,19 @@ export async function POST(request: NextRequest) {
     });
   }
 
+  const bodyResult = await readJsonBody(request);
+  if (!bodyResult.ok) {
+    return respond(request, {
+      route: "/api/auth/login",
+      startedAtMs,
+      status: bodyResult.status,
+      body: { error: bodyResult.error, code: "payload_too_large" },
+      headers: rateLimitHeaders(rate),
+    });
+  }
+
   try {
-    const rawBody = (await request.json().catch(() => ({}))) as unknown;
+    const rawBody = bodyResult.data;
     requestBody = rawBody;
     const parsed = loginSchema.safeParse(rawBody);
 
@@ -110,11 +122,19 @@ export async function POST(request: NextRequest) {
       });
     }
 
-    const challengeResult = await verifyWalletChallenge({
+    let challengeResult = await verifyWalletChallenge({
       challengeId: parsed.data.challengeId,
       publicKey: normalizedWallet,
       signature: parsed.data.signature,
     });
+
+    if (
+      !challengeResult.ok &&
+      challengeResult.code === "missing" &&
+      consumedSignatures.has(parsed.data.signature)
+    ) {
+      challengeResult = { ok: false, code: "replayed" };
+    }
 
     if (!challengeResult.ok) {
       const countsAsFailure = challengeResult.code === "invalid_signature";
@@ -130,7 +150,10 @@ export async function POST(request: NextRequest) {
         route: "/api/auth/login",
         startedAtMs,
         status: challengeResult.code === "invalid_signature" ? 401 : 400,
-        body: { error: challengeErrorMessage(challengeResult.code) },
+        body: {
+          error: challengeErrorMessage(challengeResult.code),
+          code: challengeResult.code,
+        },
         headers: {
           ...rateLimitHeaders(rate),
           ...(failure?.justLocked ? { "Retry-After": String(failure.retryAfterSeconds) } : {}),
@@ -161,13 +184,13 @@ export async function POST(request: NextRequest) {
       source: "external",
       provider: "login",
     });
+    consumedSignatures.add(parsed.data.signature);
 
     const session = startSession({
       email: `wallet:${normalizedWallet}`,
       role,
       roles,
       userId,
-      publicKey: normalizedWallet,
     });
 
     const response = respond(request, {
