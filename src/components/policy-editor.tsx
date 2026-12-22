@@ -9,6 +9,8 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Input } from "@/components/ui/input";
 import { useAuthSession } from "@/lib/auth/use-auth-session";
 import type { SimulationReport, SimulationSource } from "@/lib/decision/simulate";
+import type { PolicyVersionTraceReport } from "@/lib/decision/version-trace";
+import { demoScenarios } from "@/lib/scenarios/seed";
 import type { DecisionType, PolicyConfig } from "@/lib/types/domain";
 import { PolicyImportExport } from "@/components/policy-import-export";
 
@@ -60,6 +62,11 @@ type RollbackPreviewResponse = {
   error?: string;
 };
 
+type VersionTraceResponse = {
+  report?: PolicyVersionTraceReport;
+  error?: string;
+};
+
 function listToText(list: string[]) {
   return list.join("\n");
 }
@@ -94,6 +101,11 @@ export function PolicyEditor() {
   const [rollbackPreview, setRollbackPreview] = useState<SimulationReport | null>(null);
   const [rollbackPreviewStatus, setRollbackPreviewStatus] = useState<string | null>(null);
   const [previewingRollback, setPreviewingRollback] = useState(false);
+  const [traceSampleId, setTraceSampleId] = useState<string>(demoScenarios[0]?.id ?? "");
+  const [traceVersionsInput, setTraceVersionsInput] = useState<string>("");
+  const [traceReport, setTraceReport] = useState<PolicyVersionTraceReport | null>(null);
+  const [traceStatus, setTraceStatus] = useState<string | null>(null);
+  const [tracing, setTracing] = useState(false);
 
   const writeDisabled = loading || sessionLoading || !isOperator;
 
@@ -354,6 +366,47 @@ export function PolicyEditor() {
       setRollbackPreviewStatus(error instanceof Error ? error.message : "Unexpected rollback preview error.");
     } finally {
       setPreviewingRollback(false);
+    }
+  }
+
+  async function runVersionTrace() {
+    if (!isOperator) {
+      setTraceStatus("Viewer role is read-only. Login as operator to trace policy versions.");
+      return;
+    }
+
+    const versionsText = traceVersionsInput.trim();
+    const query = new URLSearchParams({ sample: traceSampleId });
+    if (versionsText) {
+      query.set("versions", versionsText);
+    }
+
+    setTracing(true);
+    setTraceStatus(null);
+    try {
+      const response = await fetch(`/api/policy/trace?${query.toString()}`, {
+        cache: "no-store",
+      });
+      const payload = (await response.json()) as VersionTraceResponse;
+
+      if (!response.ok || payload.error || !payload.report) {
+        setTraceReport(null);
+        setTraceStatus(payload.error ?? "Version trace failed.");
+        return;
+      }
+
+      setTraceReport(payload.report);
+      const changedCount = payload.report.transitions.filter((transition) => transition.changed).length;
+      setTraceStatus(
+        `Evaluated ${payload.report.points.filter((point) => point.present).length} saved version(s) against "${
+          payload.report.sample.label
+        }": ${changedCount} decision change(s). Read-only — the active policy did not change.`,
+      );
+    } catch (error) {
+      setTraceReport(null);
+      setTraceStatus(error instanceof Error ? error.message : "Unexpected version trace error.");
+    } finally {
+      setTracing(false);
     }
   }
 
@@ -730,6 +783,152 @@ export function PolicyEditor() {
             <p className="text-sm text-[hsl(var(--muted-foreground))]">Evaluating draft policy...</p>
           ) : simulation ? (
             <SimulationPanel report={simulation} />
+          ) : null}
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>Trace a sample action across saved versions</CardTitle>
+          <CardDescription>
+            Evaluate one seeded sample against a bounded set of saved policy versions with fixed usage and a fixed time.
+            Switch the sample or expand a transition to inspect trigger code changes. This read path never changes the active policy.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <div className="flex flex-wrap items-end gap-3">
+            <label className="flex flex-col gap-1 text-sm">
+              <span className="text-[hsl(var(--muted-foreground))]">Sample action</span>
+              <select
+                className="rounded-xl border border-[hsl(var(--border))] bg-[hsl(var(--muted)/0.4)] px-3 py-2 text-sm"
+                value={traceSampleId}
+                disabled={writeDisabled || tracing}
+                onChange={(event) => setTraceSampleId(event.target.value)}
+              >
+                {demoScenarios.map((scenario) => (
+                  <option key={scenario.id} value={scenario.id}>
+                    {scenario.title}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="flex flex-col gap-1 text-sm">
+              <span className="text-[hsl(var(--muted-foreground))]">Versions (optional, comma-separated)</span>
+              <Input
+                className="w-52"
+                placeholder="Latest saved versions"
+                value={traceVersionsInput}
+                disabled={writeDisabled || tracing}
+                onChange={(event) => setTraceVersionsInput(event.target.value)}
+              />
+            </label>
+            <Button onClick={runVersionTrace} disabled={writeDisabled || tracing}>
+              {tracing ? "Tracing..." : "Trace versions"}
+            </Button>
+          </div>
+
+          {traceStatus ? (
+            <Alert className="border-[hsl(var(--accent)/0.2)] bg-[hsl(var(--accent)/0.05)]">
+              <AlertTitle>Version trace status</AlertTitle>
+              <AlertDescription>{traceStatus}</AlertDescription>
+            </Alert>
+          ) : null}
+
+          {tracing ? (
+            <p className="text-sm text-[hsl(var(--muted-foreground))]">Evaluating saved versions...</p>
+          ) : traceReport ? (
+            <div className="space-y-4">
+              <p className="text-xs text-[hsl(var(--muted-foreground))]">
+                Fixed usage: {traceReport.fixedUsage.spentXLM} XLM spent, {traceReport.fixedUsage.toolCalls} tool call(s).
+                Fixed time: {traceReport.fixedTime}.
+              </p>
+              <ol className="space-y-2">
+                {traceReport.points.map((point) => (
+                  <li
+                    key={point.version}
+                    className={`rounded-lg border p-2 text-sm ${
+                      point.present ? "border-[hsl(var(--border))]" : "border-dashed border-red-500/40 bg-red-500/5"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <span className="font-medium">v{point.version}</span>
+                      {point.status === "missing" ? (
+                        <span className="text-xs font-semibold text-red-400">missing version</span>
+                      ) : (
+                        <DecisionTag decision={point.decision!} />
+                      )}
+                    </div>
+                    {point.status === "evaluated" && point.triggeredCodes.length > 0 ? (
+                      <p className="mt-1 font-mono text-xs text-[hsl(var(--muted-foreground))]">
+                        {point.triggeredCodes.join(", ")}
+                      </p>
+                    ) : null}
+                  </li>
+                ))}
+              </ol>
+
+              <div className="space-y-2">
+                <p className="text-sm font-semibold">Transitions</p>
+                {traceReport.transitions.length === 0 ? (
+                  <p className="text-xs text-[hsl(var(--muted-foreground))]">
+                    Need at least two evaluated versions to show a transition.
+                  </p>
+                ) : (
+                  traceReport.transitions.map((transition) => (
+                    <details
+                      key={`${transition.fromVersion}-${transition.toVersion}`}
+                      className={`rounded-lg border p-2 text-sm ${
+                        transition.changed
+                          ? "border-amber-500/40 bg-amber-500/5"
+                          : "border-[hsl(var(--border))]"
+                      }`}
+                    >
+                      <summary className="flex cursor-pointer list-none flex-wrap items-center justify-between gap-2">
+                        <span className="flex flex-wrap items-center gap-2">
+                          <span>v{transition.fromVersion}</span>
+                          <DecisionTag decision={transition.fromDecision} />
+                          <span>→</span>
+                          <span>v{transition.toVersion}</span>
+                          <DecisionTag decision={transition.toDecision} />
+                        </span>
+                        <span
+                          className={
+                            transition.changed
+                              ? "text-xs font-semibold text-amber-400"
+                              : "text-xs text-[hsl(var(--muted-foreground))]"
+                          }
+                        >
+                          {transition.changed ? "decision changed" : "no decision change"}
+                        </span>
+                      </summary>
+                      <div className="mt-2 space-y-1 border-t border-[hsl(var(--border))] pt-2 text-xs">
+                        {transition.gapVersions.length > 0 ? (
+                          <p className="text-red-400">
+                            Missing versions skipped: {transition.gapVersions.map((version) => `v${version}`).join(", ")}
+                          </p>
+                        ) : null}
+                        <p>
+                          <span className="text-emerald-400">Added trigger codes:</span>{" "}
+                          {transition.addedTriggerCodes.length > 0 ? (
+                            <span className="font-mono">{transition.addedTriggerCodes.join(", ")}</span>
+                          ) : (
+                            <span className="text-[hsl(var(--muted-foreground))]">none</span>
+                          )}
+                        </p>
+                        <p>
+                          <span className="text-red-400">Removed trigger codes:</span>{" "}
+                          {transition.removedTriggerCodes.length > 0 ? (
+                            <span className="font-mono">{transition.removedTriggerCodes.join(", ")}</span>
+                          ) : (
+                            <span className="text-[hsl(var(--muted-foreground))]">none</span>
+                          )}
+                        </p>
+                      </div>
+                    </details>
+                  ))
+                )}
+              </div>
+            </div>
           ) : null}
         </CardContent>
       </Card>

@@ -27,8 +27,9 @@ export async function evaluateDecision(
   action: AgentAction,
   policy: PolicyConfig,
   usage: DailyUsage,
+  now: Date = new Date(),
 ): Promise<DecisionResult> {
-  const policyResult = evaluatePolicy(action, policy, usage);
+  const policyResult = evaluatePolicy(action, policy, usage, now);
   const security = await evaluateSecurity(action);
 
   const severeSecurityFinding = security.findings.some(
