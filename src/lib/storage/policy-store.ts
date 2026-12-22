@@ -41,7 +41,7 @@ export class PolicyVersionConflict extends Error {
   }
 }
 
-type PolicyHistoryEntry = {
+export type PolicyHistoryEntry = {
   version: number;
   updatedAt: string;
   updatedBy?: string;
@@ -482,6 +482,65 @@ export async function getPolicyVersionByNumber(targetVersion: number) {
     updatedBy: matched.updatedBy,
     policy: normalizePolicy(matched.policy),
   };
+}
+
+/**
+ * Read a bounded set of saved policy versions by number. Read-only: this never
+ * mutates the active policy, history, audit log, or usage state. Versions that
+ * do not exist are omitted from the result, so callers can detect gaps.
+ */
+export async function getPolicyVersionsByNumbers(versions: number[]): Promise<PolicyHistoryEntry[]> {
+  const unique = Array.from(new Set(versions)).filter(
+    (version) => Number.isInteger(version) && version > 0,
+  );
+
+  if (unique.length === 0) {
+    return [];
+  }
+
+  const initialized = await ensureDbPolicyState();
+  if (initialized.available) {
+    const db = await runWithDatabase("getPolicyVersionsByNumbers", async (pool) => {
+      const result = await pool.query<{
+        version: number;
+        updated_at: string;
+        updated_by: string | null;
+        policy: PolicyConfig;
+      }>(
+        `
+          SELECT version, updated_at, updated_by, policy
+          FROM fortexa_policy_history
+          WHERE version = ANY($1::int[])
+          ORDER BY version ASC
+        `,
+        [unique]
+      );
+
+      return result.rows.map((row) => ({
+        version: row.version,
+        updatedAt: new Date(row.updated_at).toISOString(),
+        updatedBy: row.updated_by ?? undefined,
+        policy: normalizePolicy(row.policy),
+      }));
+    });
+
+    if (db.available) {
+      return db.value;
+    }
+  }
+
+  const historyStore = await readHistoryStore();
+  const wanted = new Set(unique);
+
+  return (historyStore.entries ?? [])
+    .filter((entry) => wanted.has(entry.version))
+    .sort((left, right) => left.version - right.version)
+    .map((entry) => ({
+      version: entry.version,
+      updatedAt: entry.updatedAt,
+      updatedBy: entry.updatedBy,
+      policy: normalizePolicy(entry.policy),
+    }));
 }
 
 export async function rollbackPolicyVersion(targetVersion: number, updatedBy?: string) {

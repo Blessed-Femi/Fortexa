@@ -50,7 +50,12 @@ export const defaultPolicyConfig: PolicyConfig = {
   },
 };
 
-export function evaluatePolicy(action: AgentAction, policy: PolicyConfig, usage: DailyUsage): PolicyEvaluation {
+export function evaluatePolicy(
+  action: AgentAction,
+  policy: PolicyConfig,
+  usage: DailyUsage,
+  now: Date = new Date(),
+): PolicyEvaluation {
   validateNoDuplicateRules(policy);
   const triggers: PolicyTrigger[] = [];
   const normalizedDomain = normalizeDomain(action.domain);
@@ -126,7 +131,6 @@ export function evaluatePolicy(action: AgentAction, policy: PolicyConfig, usage:
   }
 
   if (policy.allowedHours) {
-    const now = new Date();
     const start = new Date(now);
     const end = new Date(now);
     start.setHours(policy.allowedHours.start, 0, 0, 0);

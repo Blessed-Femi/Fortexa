@@ -161,6 +161,18 @@ export const policySimulateRequestSchema = z.object({
   auditSampleSize: z.number().int().min(1).max(10).optional(),
 });
 
+/** Upper bound on how many saved versions one version trace may evaluate. */
+export const MAX_TRACE_VERSIONS = 20;
+
+export const policyVersionTraceQuerySchema = z.object({
+  sample: z.string().trim().min(1).max(160),
+  versions: z
+    .array(z.number().int().positive())
+    .min(1)
+    .max(MAX_TRACE_VERSIONS)
+    .optional(),
+});
+
 export type AgentActionInput = z.infer<typeof agentActionSchema>;
 export type DecisionRequestInput = z.infer<typeof decisionRequestSchema>;
 export type AgentPlanRequestInput = z.infer<typeof agentPlanRequestSchema>;
