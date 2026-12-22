@@ -1,3 +1,4 @@
+import { promises as fs } from "node:fs";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
@@ -20,6 +21,7 @@ import {
   listAuditEntries,
 } from "@/lib/storage/audit-store";
 import { getPolicyConfig, updatePolicyConfig } from "@/lib/storage/policy-store";
+import { getFortexaStorePath } from "@/lib/storage/paths";
 import type { PolicyVersionTraceReport } from "@/lib/decision/version-trace";
 
 const USER_ID = "trace-route-operator";
@@ -74,7 +76,8 @@ describe("/api/policy/trace route", () => {
     const current = await getPolicyConfig();
     const baseVersion = current.version;
 
-    // Seed saved versions: vBase approves, vBase+1 needs approval, vBase+2 blocks.
+    // Seed saved versions: approve, then a placeholder that we remove from
+    // history to create a real hole, then require-approval, then block.
     const approve = await updatePolicyConfig(
       {
         ...defaultPolicyConfig,
@@ -82,6 +85,10 @@ describe("/api/policy/trace route", () => {
         perTxCapXLM: 1000,
         dailyCapXLM: 10000,
       },
+      USER_ID,
+    );
+    const placeholder = await updatePolicyConfig(
+      { ...approve.policy, riskThreshold: 50 },
       USER_ID,
     );
     const requireApproval = await updatePolicyConfig(
@@ -95,6 +102,18 @@ describe("/api/policy/trace route", () => {
       },
       USER_ID,
     );
+
+    // Remove the placeholder entry from saved history so the requested
+    // version list contains a missing version between evaluated versions.
+    const historyFile = getFortexaStorePath("policy-history.json");
+    const historyRaw = await fs.readFile(historyFile, "utf8");
+    const historyData = JSON.parse(historyRaw) as {
+      entries: Array<{ version: number }>;
+    };
+    historyData.entries = historyData.entries.filter(
+      (entry) => entry.version !== placeholder.version,
+    );
+    await fs.writeFile(historyFile, JSON.stringify(historyData, null, 2), "utf8");
 
     await consumeUsage(USER_ID, 25);
     await appendAuditEntry(USER_ID, {
@@ -119,13 +138,13 @@ describe("/api/policy/trace route", () => {
     const usageBefore = await getDailyUsage(USER_ID);
     const auditBefore = await listAuditEntries(USER_ID);
 
-    // Reordered versions plus one missing version above the saved range.
-    const missingVersion = block.version + 100;
+    // Reordered versions with the missing placeholder between evaluated ones.
+    const missingVersion = placeholder.version;
     const versions = [
-      missingVersion,
       block.version,
       requireApproval.version,
       approve.version,
+      missingVersion,
     ].join(",");
 
     const response = await GET(
@@ -138,19 +157,20 @@ describe("/api/policy/trace route", () => {
 
     expect(report.requestedVersions).toEqual([
       approve.version,
+      missingVersion,
       requireApproval.version,
       block.version,
-      missingVersion,
     ]);
     expect(report.points.map((point) => [point.version, point.status])).toEqual([
       [approve.version, "evaluated"],
+      [missingVersion, "missing"],
       [requireApproval.version, "evaluated"],
       [block.version, "evaluated"],
-      [missingVersion, "missing"],
     ]);
     expect(report.points[0].decision).toBe("APPROVE");
-    expect(report.points[1].decision).toBe("REQUIRE_APPROVAL");
-    expect(report.points[2].decision).toBe("BLOCK");
+    expect(report.points[1].decision).toBeNull();
+    expect(report.points[2].decision).toBe("REQUIRE_APPROVAL");
+    expect(report.points[3].decision).toBe("BLOCK");
 
     expect(report.transitions).toHaveLength(2);
     expect(report.transitions[0]).toMatchObject({
@@ -158,6 +178,8 @@ describe("/api/policy/trace route", () => {
       toVersion: requireApproval.version,
       changed: true,
       addedTriggerCodes: ["PER_TX_CAP_EXCEEDED"],
+      removedTriggerCodes: [],
+      gapVersions: [missingVersion],
     });
     expect(report.transitions[1]).toMatchObject({
       fromVersion: requireApproval.version,
